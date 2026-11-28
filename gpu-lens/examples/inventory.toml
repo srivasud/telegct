@@ -1,0 +1,19 @@
+# GPU Lens inventory: maps hosts to physical location (GPULENS_INVENTORY=this file).
+# Until Helios reports rack/tray/slot itself (designs/design.md Q-1), this is the source of truth.
+
+[defaults]
+cluster = "helios-lab"
+
+[hosts."helios-r01-t01"]
+rack = "R01"
+tray = "T01"
+slots = ["OAM0", "OAM1", "OAM2", "OAM3"]     # by GPU index as amdsmi enumerates them
+
+[hosts."helios-r01-t02"]
+rack = "R01"
+tray = "T02"
+slots = ["OAM0", "OAM1", "OAM2", "OAM3"]
+
+[hosts."mi300x-dev-01"]                       # a standalone Instinct box
+rack = "LAB-A"
+tray = "node01"

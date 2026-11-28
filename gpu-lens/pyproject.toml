@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpu-lens"
+version = "0.1.0"
+description = "Point-in-time GPU allocation maps and memory time series for GPU processes, from process to tray to rack."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+dependencies = []  # the agent core has no hard dependencies
+
+[project.optional-dependencies]
+amd = ["amdsmi"]                    # ships with ROCm; pip wheel name may vary by ROCm release
+nvidia = ["nvidia-ml-py>=12.535"]
+s3 = ["boto3>=1.28"]                # AWS S3, MinIO, any S3-compatible store
+gcs = ["google-cloud-storage>=2.10"]
+viewer = ["fastapi>=0.110", "uvicorn>=0.27", "duckdb>=1.0", "boto3>=1.28"]
+dev = ["pytest>=8", "httpx>=0.27"]
+all = ["gpu-lens[s3,gcs,viewer,dev]"]
+
+[project.scripts]
+gpulens = "gpulens.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gpulens = ["server/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

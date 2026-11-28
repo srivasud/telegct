@@ -1,0 +1,63 @@
+# Phase-1 stack: MinIO (long-term archive) + async collector + backend API/UI.
+# Hot DB = SQLite on the shared "hot" volume (collector writes, API reads).
+#
+#   docker compose -f deploy/docker-compose.yml up --build
+#   docker compose -f deploy/docker-compose.yml run --rm seed      # optional demo data
+#
+x-gpulens-env: &gpulens-env
+  GPULENS_HOTDB: sqlite:////data/hot.db
+  GPULENS_ARCHIVE: s3://gpulens/archive
+  GPULENS_S3_ENDPOINT: http://minio:9000
+  AWS_ACCESS_KEY_ID: gpulens
+  AWS_SECRET_ACCESS_KEY: gpulens-secret
+  AWS_REGION: us-east-1
+
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: gpulens
+      MINIO_ROOT_PASSWORD: gpulens-secret
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [minio:/data]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      retries: 20
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on: { minio: { condition: service_healthy } }
+    entrypoint: >
+      sh -c "mc alias set local http://minio:9000 gpulens gpulens-secret &&
+             mc mb -p local/gpulens &&
+             mc ilm rule add --expire-days 90 local/gpulens || true"
+
+  collector:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    command: ["collector", "--port", "8686", "--hotdb", "sqlite:////data/hot.db", "--archive", "s3://gpulens/archive"]
+    environment: *gpulens-env
+    ports: ["8686:8686"]
+    volumes: [hot:/data]
+    depends_on: { minio-init: { condition: service_completed_successfully } }
+
+  api:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    command: ["api", "--port", "8687", "--hotdb", "sqlite:////data/hot.db", "--archive", "s3://gpulens/archive"]
+    environment: *gpulens-env
+    ports: ["8687:8687"]
+    volumes: [hot:/data]
+    depends_on: [collector]
+
+  seed:
+    profiles: ["demo"]
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    command: ["simulate", "--hours", "6", "--hotdb", "sqlite:////data/hot.db", "--archive", "s3://gpulens/archive"]
+    environment: *gpulens-env
+    volumes: [hot:/data]
+    depends_on: { minio-init: { condition: service_completed_successfully } }
+
+volumes:
+  minio: {}
+  hot: {}
