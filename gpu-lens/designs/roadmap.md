@@ -10,11 +10,12 @@
 > Multi-worker decision D-021: each worker SDK emits its own process data; one node agent emits device rows. Complete and validate the local agent before starting collector integration, then build the viewer.
 > Topology decision D-022: provider-backed AMD/NVIDIA physical placement discovery is planned for Phase 2 where supported; environment and inventory mappings remain fallbacks, and unknown placement must not be guessed.
 > vLLM observability decision D-023: measure KV-cache capacity/occupancy and request pressure at engine scope, explicitly assign one scrape owner per engine, and sample on an independent configurable cadence. Initial scrape/10-second collection is implemented; capacity bytes and automatic duplicate-owner protection remain open.
+> Proposed decisions D-025–D-030: node-agent vLLM engine discovery with recorded scrape status; observe → explain → act findings catalog; Slurm job mapping with advisory-first recommendations; request/flow attribution from request records; model-owner cost report from runtime metrics; KV retention and fragmentation findings.
 
 ## Current execution order
 
 1. Complete local GPU Lens agent behavior and multi-worker correctness (P1-AG-16); keep local output under `./gpulens-data` by default.
-2. Implement vLLM engine-level capacity/occupancy and request metrics, single-owner scraping, and a separate configurable cadence (P1-AG-08/09/17/18); use 10 seconds for the initial RunPod vLLM-metrics test cadence and measure overhead/detection usefulness before selecting a production default.
+2. Implement vLLM engine-level capacity/occupancy and request metrics, single-owner scraping, and a separate configurable cadence (P1-AG-08/09/17/18); first fix node-mode discovery and scrape status (P1-AG-20/21/22), which the Nov 2026 RunPod run showed were missing; use 10 seconds for the initial RunPod vLLM-metrics test cadence and measure overhead/detection usefulness before selecting a production default.
 3. Validate on a rented RunPod GPU with a small Mistral-7B ticket-classification fine-tune using only synthetic sample tickets; verify metric meaning, worker/engine deduplication, sampling timestamps/cadences, overhead, and local artifacts.
 4. Implement and validate the asynchronous collector and target storage path.
 5. Integrate and validate the dashboard/viewer against the collector and stored data.
@@ -78,6 +79,11 @@ Collector and viewer work are intentionally out of scope until the local agent, 
 | P1-AG-17 | Single-owner vLLM engine scrape | Explicit `vllm_metrics_owner` enables one selected process to scrape each logical endpoint; preserve engine and per-GPU/worker labels; validate rank selection, duplicate-owner prevention, mapping, and rack/tray aggregation | 🟡 |
 | P1-AG-18 | Independent vLLM sampling and delivery cadence | Configurable vLLM scrape cadence defaults to 10 seconds, independent of device/process sampling and periodic flushing; preserve each scrape timestamp and labeled series; measure detection usefulness/overhead and validate at RunPod; adaptive cadence remains bounded and testable | 🟡 |
 | P1-AG-19 | Periodic in-process diagnostic snapshots | Attached process captures allocator map and Python thread stacks every 300 seconds by default; configurable or disabled; manual/OOM/pressure/growth triggers remain; designated vLLM owner snapshots include labeled `/metrics`; test cadence, multi-worker behavior, artifact size, and overhead | 🟡 |
+| P1-AG-20 | Node-agent vLLM engine discovery (D-025) | `gpulens agent --mode node` maps `vllm` process rows to engine roots, reads port/flags from the root, scrapes each root once per `vllm_interval`, skips roots with an attached owner, emits `kind="engine"` rows with root identity, `engine_gpu_uuids`, `model_name`; CLI `--vllm/--no-vllm`, `--vllm-interval`, `--vllm-metrics-url` and `GPULENS_VLLM_*` env; tests with fake process tree + fake `/metrics` server; re-run P1-OPS-09 | ⬜ |
+| P1-AG-21 | vLLM scrape status (D-025) | Every scrape attempt writes `vllm_scrape_status` (`ok`, `refused`, `timeout`, `http_<code>`, `no_vllm_metrics`, `parse_error`); failures are rows, not only log lines; test each status | ⬜ |
+| P1-AG-22 | KV capacity in tokens | `kv_capacity_tokens = num_gpu_blocks × block_size` from `vllm:cache_config_info` labels; unknown when labels absent; feeds P1-AG-09 bytes once `bytes_per_token` is available from model config | ⬜ |
+| P1-AG-23 | Compute activity in backends | Optional device compute activity and per-process compute share (NVML process utilization / amdsmi engine usage) when available; `None` otherwise; Q-12 | ⬜ |
+| P1-AG-24 | Slurm job mapping (D-027) | `slurm_job_id` / `slurm_step_id` on sample, engine and snapshot rows from cgroup path or `SLURM_*` environ entries only; record method; fixtures for cgroup v1/v2 and denied environ | ⬜ |
 
 #### Async collector (`src/gpulens/server/collector.py`)
 
@@ -93,6 +99,7 @@ Collector and viewer work are intentionally out of scope until the local agent, 
 | P1-COL-08 | Collector self-metrics | Prometheus `/metrics` (queue depth, rows/s, errors) | ⬜ |
 | P1-COL-09 | Async agent-to-collector stream | Long-lived chunked NDJSON stream or equivalent batched transport; agent I/O stays off workload path; bounded queue, jitter, spool/retry, and backpressure are tested | ⬜ |
 | P1-COL-10 | Durable collector acceptance | Define/test when sample and snapshot requests are acknowledged; snapshot object + ClickHouse index retries are idempotent and recoverable without Kafka | ⬜ |
+| P1-COL-11 | Request-row ingest (D-028) | Accept `kind="request"` rows from OTLP traces or gateway logs; reject rows containing prompt/completion text fields; dedupe by `request_id` | ⬜ |
 
 #### Backend API (`src/gpulens/server/api.py`, `hotdb/`, `analysis.py`)
 
@@ -106,6 +113,8 @@ Collector and viewer work are intentionally out of scope until the local agent, 
 | P1-API-06 | OpenAPI contract published | `designs/openapi.json` generated in CI; UI built against it | ⬜ |
 | P1-API-07 | Long-range queries over Iceberg | API reads archived sample history through the selected Iceberg query integration for windows outside hot retention | ⬜ (catalog/query engine decision required; design Q-6) |
 | P1-API-08 | GPU inventory and topology history | Store versioned GPU identities and effective-dated location assignments in ClickHouse; current and historical hierarchy queries return correct placement after moves | ⬜ |
+| P1-API-09 | Findings catalog (D-026, D-030) | Add KV saturation, KV retention (gated on Q-9), fragmentation, over-sharded engine, rank imbalance, idle GPU allocation; each with threshold, minimum duration, evidence window, confidence, estimated saving; simulator scenarios + false-positive tests | ⬜ |
+| P1-API-10 | Flow attribution queries (D-028) | Per-flow KV in use over time, KV byte-seconds, token share, prefix-cache hit rate; in-flight flows for a snapshot timestamp | ⬜ |
 
 #### Micro-frontend UI (`src/gpulens/server/static/`)
 
@@ -118,6 +127,9 @@ Collector and viewer work are intentionally out of scope until the local agent, 
 | P1-UI-05 | Rack layout view | Physical Helios rack picture (trays × OAM slots) colored by metric | ⬜ |
 | P1-UI-06 | Accessibility | Table view toggle for every heat map; keyboard navigation | ⬜ |
 | P1-UI-07 | Time-range brush + auto-refresh | Drag on heat map axis to zoom; 30 s refresh | ⬜ |
+| P1-UI-08 | GPU memory map view | Stacked bar per GPU per design §5.4a: free, driver overhead, per process; vLLM split into weights/workspace/KV in use/KV idle; unknown layers shown as unknown, not guessed | ⬜ |
+| P1-UI-09 | Inference engine drill-down | Engine's GPUs side by side; KV in use, running/waiting, tokens/s per GPU, preemptions over time; `--gpu-memory-utilization` vs observed peak; flow breakdown when request rows exist | ⬜ |
+| P1-UI-10 | Training job drill-down | Allocator allocated/reserved/peak timeline, top allocation sites, leak trend, OOM snapshot link, compute activity | ⬜ |
 
 #### Packaging, test, demo
 
@@ -174,3 +186,13 @@ Goal: the collector and API never know which database they talk to. Customers pl
 - Correlate with power/thermals (TeleGCT-style PDU correlation) and RCCL/NCCL traffic.
 - Native (HIP/CUDA) allocation tracking for non-PyTorch workloads (LD_PRELOAD shim / rocprofiler-sdk).
 - JAX and SGLang captures.
+
+### Planned Phase-4 tasks (D-027, D-029)
+
+| ID | Task | Acceptance criteria |
+|---|---|---|
+| P4-SLURM-01 | Right-sizing reports | Per job and per user: requested vs peak-needed GPUs/memory, idle allocations, vLLM reserved vs used; evidence window cited |
+| P4-SLURM-02 | `job_submit` advisory hints | For recurring jobs, warn or suggest a smaller request from history; advisory only; opt-in per partition |
+| P4-SLURM-03 | Placement hints | Co-location capacity from idle KV; same-tray/rack hints for communication-bound jobs |
+| P4-SLURM-04 | Enforcement (gated) | Only after P4-SLURM-01–03 meet an agreed precision target on real clusters; decision recorded as a new D-0xx |
+| P4-MOD-01 | Model-owner cost report | Per model version: memory split, tokens/s per GPU, cost per 1,000 output tokens, prompt/output length distributions, prefix-cache hit rate, design hints as hypotheses, version comparison; no weight-level analysis |

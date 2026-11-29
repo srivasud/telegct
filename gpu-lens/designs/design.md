@@ -145,6 +145,17 @@ In Phase 2, add provider-backed physical topology discovery for AMD and NVIDIA w
 
 **Engine ownership and aggregation.** vLLM endpoint metrics are engine-scoped unless their labels establish a narrower worker/GPU scope. Enable scraping on exactly one selected process per logical engine with `gpulens.attach(vllm_metrics_owner=True, ...)`; in a worker integration, select that owner explicitly (for example, the designated rank) and leave scraping disabled in other workers. Set a stable `vllm_engine_id` when the endpoint identity is not sufficient. The sampler preserves all metric labels in `vllm_metrics_json` and does not sum across them. Scalar summary fields are populated only when the endpoint exposes exactly one matching series; ambiguous multi-series metrics remain available in the raw labeled payload and their scalar summary is null until metric semantics are validated. Engine rows have `kind="engine"` and carry the resolved host/location plus engine identity. The designated owner's full snapshots also include the labeled `/metrics` series and normalized cache/request summary; non-owner worker snapshots do not scrape the shared endpoint. This is explicit configuration, not automatic leader election; deployment must avoid enabling more than one owner for an endpoint. The node agent's `--device-only` mode still skips process enumeration and does not itself scrape vLLM endpoints (P1-AG-17 remains partial).
 
+**Node-agent engine discovery (D-025, P1-AG-20).** Today `gpulens agent --mode node` never scrapes vLLM: the CLI does not set `vllm_metrics_owner`, and `GPULENS_VLLM_*` variables are read only by `attach()`. The planned behavior:
+
+1. From the process rows of a sample, take every PID classified `vllm` (e.g. NVML reports `VLLM::EngineCor`).
+2. Walk `PPid` to the **engine root**: the top-most ancestor whose command line is vLLM (`vllm serve`, `vllm.entrypoints.*`, `dynamo.vllm`). Group child PIDs and their GPU UUIDs under that root.
+3. Read flags from the root's ancestry with `procinfo.vllm_flags`: `--port`, `--host`, `--gpu-memory-utilization`, `-tp/--tensor-parallel-size`, `-pp`, `--data-parallel-size`, model / `--served-model-name`.
+4. Engine identity = `(machine_id, root_pid, root_start_ticks)` (`/etc/machine-id`; field 22 of `/proc/<pid>/stat`). A restart is a new engine.
+5. Scrape `http://<host or 127.0.0.1>:<port>/metrics` once per root per `vllm_interval`; skip roots with an attached-owner marker in `/tmp/gpulens/`.
+6. Emit one `kind="engine"` row per attempt with `vllm_scrape_status`, root identity, `engine_gpu_uuids`, `model_name` (from the `model_name` label, else flags), flags, and the summarized series. Failures produce a row with status and null metrics, never silence.
+
+CLI: `--vllm/--no-vllm` (default on in node mode), `--vllm-interval` (default 10 s), `--vllm-metrics-url` (single-engine override). Environment variables match `attach()`.
+
 **Capacity gap.** The vLLM `/metrics` implementation records occupancy fraction, request gauges, and the preemption counter (`vllm:num_preemptions_total`, with fallback to older `vllm:num_preemptions`) when each has an unambiguous series. A RunPod test on vLLM 0.34.0 confirmed these names and labels (`engine`, `model_name`); idle values were zero after one short request. `kv_pool_bytes` and `kv_used_bytes` remain null until a supported vLLM version's metrics or a validated capacity source provides pool size; `gpu_memory_utilization` is not used as a substitute.
 
 ### 4.4 Agent — `src/gpulens/agent.py`
@@ -226,6 +237,12 @@ Framework-free Web Components with Shadow DOM: `<gpu-lens-app>`, `<gpu-lens-heat
 | `alloc_reserved_bytes, alloc_allocated_bytes, alloc_peak_bytes, alloc_retries` | allocator (in-process mode only) |
 | `kv_usage_frac, kv_pool_bytes, gpu_mem_util_setting` | vLLM |
 | `idle_bytes` *(derived at ingest)* | held but unused: `(1-kv_usage)×kv_pool` for vLLM, else `reserved−allocated` |
+| `kv_capacity_tokens` *(planned, P1-AG-22)* | `num_gpu_blocks × block_size` from `vllm:cache_config_info` labels; exact, no model config needed |
+| `vllm_scrape_status` *(planned, engine rows, D-025)* | `ok`, `refused`, `timeout`, `http_<code>`, `no_vllm_metrics`, `parse_error` |
+| `engine_root_pid, engine_root_start, engine_gpu_uuids, model_name` *(planned, engine rows)* | engine identity and engine → GPU mapping |
+| `slurm_job_id, slurm_step_id` *(planned, D-027)* | Slurm attribution when known |
+
+**Do not sum `gpu_used_bytes` across rows.** The device value is repeated on every process row of the same GPU and timestamp; take device memory from `kind="device"` rows (or one row per `gpu_uuid, ts`).
 
 ### 5.2 Snapshot document and index
 
@@ -247,6 +264,29 @@ GPU identity records and location assignments (cluster/rack/tray/slot/host) are 
 
 The demo story is the gap between **pressure** (~90%) and **demand** (~40%).
 
+### 5.4a GPU memory map composition
+
+The driver (NVML / amdsmi) reports device total/used and one opaque number per process. A per-GPU memory map is composed from several sources, never from memory contents (D-001):
+
+```
+GPU total
+├── free
+├── driver/context overhead   = device used − Σ process used
+├── vLLM engine process(es)   (driver: one number per process)
+│   ├── weights               startup log / model config (params × dtype bytes ÷ TP)
+│   ├── workspace             remainder: activations, CUDA/HIP graphs, buffers
+│   └── KV pool               kv_capacity_tokens × bytes_per_token ÷ TP
+│       ├── in use            kv_usage_frac × pool
+│       └── idle              (1 − kv_usage_frac) × pool
+└── other processes           driver bytes; with attach(): allocated / cached-free / fragmented
+```
+
+`bytes_per_token = 2 × num_layers × num_kv_heads × head_dim × kv_dtype_bytes` from the model's `config.json` (latent-attention models need an architecture-specific formula). Per-rank KV heads = `max(1, num_kv_heads ÷ TP)`. Example (RunPod, A40 48.3 GB, Mistral-7B bf16): driver showed 45.96 GB device used and 45.34 GB for `VLLM::EngineCor`, flat across 21 samples; an estimated ~14.5 GB weights, ~1–3 GB workspace, ~28 GB KV pool at 128 KiB/token. Only vLLM metrics can split the pool into used and idle.
+
+### 5.4b Request rows (planned, D-028)
+
+`kind="request"`: `ts_start, ts_end, engine_id, request_id, flow_id, model_name, prompt_tokens, output_tokens, cached_tokens, kv_bytes_est`. Source: vLLM OpenTelemetry traces or gateway logs carrying the OpenAI `usage` object. No prompt or completion text is stored. Joined to engine rows by `engine_id` and time to attribute KV in use, KV byte-seconds, and shared overhead to flows.
+
 ### 5.5 Adaptive sampling
 
 The normal metric interval is 5 minutes (user-configurable to 10 minutes). With adaptive sampling enabled by default, sustained growth in process allocator bytes—or driver-reported process memory when allocator metrics are unavailable—temporarily shortens the metric interval for the affected process/GPU. Once growth stabilizes, sampling backs off gradually to the configured baseline. Users can configure the growth policy and minimum interval. The implementation must bound per-target rates and use hysteresis; exact thresholds and interval floors are set and tested in P1-AG-14. Faster samples do not trigger full allocation maps or thread maps unless an independent snapshot trigger fires.
@@ -258,6 +298,31 @@ The normal metric interval is 5 minutes (user-configurable to 10 minutes). With 
 - **Hot GPUs** — latest-bucket driver pressure ≥ 93%.
 - **Snapshot diff** — per allocation-site byte delta between two snapshots of a process; the top positive delta is the leak's source line.
 
+### 6.1 Findings catalog (D-026, planned unless marked)
+
+| Finding | Signal | Scope | Recommendation |
+|---|---|---|---|
+| Leak *(implemented)* | allocator/driver growth trend | process | allocation site with largest growth |
+| Over-reserved KV *(implemented; needs pool size)* | KV peak ≪ pool, sustained | engine | lower `--gpu-memory-utilization` |
+| KV saturation | occupancy ≈ 1, waiting > 0, preemptions rising | engine | add replica, raise memory setting, or lower `--max-model-len` |
+| KV retention (D-030) | occupancy high with running = waiting = 0 for N min | engine | investigate request lifecycle; gated on Q-9 |
+| Fragmentation (D-030) | `reserved − allocated` grows, `allocated` flat | process | allocator configuration or allocation-shape fix |
+| Over-sharded engine | load fits a smaller TP with headroom | engine | more replicas at lower TP |
+| Rank imbalance | one GPU of an engine/job consistently hotter or throttled | engine / job | rebalance stages; check hardware |
+| Idle GPU allocation | allocated GPUs with near-zero activity | job | notify owner and scheduler |
+| Starved GPU | memory held, compute low | job | input pipeline / I/O |
+| Communication-bound | high NVLink/xGMI traffic, low compute | engine / job | lower TP or tighter placement |
+| Peak spike | short peaks far above steady state | process / job | micro-batch or checkpointing for that phase |
+
+Each finding records threshold, minimum duration, evidence window, confidence, and estimated saving.
+
+### 6.2 Intelligence outputs
+
+- **Users:** findings with the exact setting to change and expected effect; next run compared with the previous one.
+- **Slurm (D-027):** reports → `job_submit` advisory hints → placement hints → enforcement only after validated precision.
+- **Model owners (D-029):** per-model-version cost profile, usage profile, design hints as hypotheses, version comparison.
+- **Flows (D-028):** per-flow KV in use, KV byte-seconds, token share, prefix-cache hit rate; in-flight flows listed on snapshots.
+
 ## 7. Deployment (Phase 1)
 
 The target deployment runs ClickHouse, an object store plus the selected Iceberg catalog/query integration, and the collector/API. Agents point at `http://collector:8686`. The existing compose stack is a SQLite + MinIO prototype and must not be mistaken for the target deployment. Production deployment details are tracked in the roadmap.
@@ -266,6 +331,7 @@ The target deployment runs ClickHouse, an object store plus the selected Iceberg
 
 - No tensor contents, ever (D-001). Snapshots contain file names, line numbers, function names and command lines — treat as **internal-confidential**; command lines may contain secrets → redact flags matching `(?i)(token|key|secret|password)` before upload (roadmap task P1-AG-07).
 - Collector: optional shared token; API: read-only, no auth. Real authn/authz is Phase 3.
+- Request rows (D-028) hold counts, timings and identifiers only, never prompt or completion text. Slurm mapping (D-027) retains only `SLURM_JOB_ID` / `SLURM_STEP_ID` from a process environment.
 - Agent needs no root for in-process mode; node mode needs access to `/dev/kfd` / `/dev/dri` (AMD) or NVML, and `CAP_SYS_PTRACE` only for `py-spy` thread dumps.
 
 ## 9. Open questions
@@ -280,3 +346,7 @@ The target deployment runs ClickHouse, an object store plus the selected Iceberg
 | Q-6 | Which Iceberg catalog and query engine should back archive commits and long-range API queries? | evaluate operational fit and API query requirements before implementation |
 | Q-7 | Which supported vLLM version/endpoint exposes KV-cache capacity, occupancy, and per-engine/per-GPU labels with validated semantics? | inspect versioned vLLM metrics and confirm on the RunPod workload |
 | Q-8 | What production vLLM metric cadence meets the desired pressure-detection latency within acceptable CPU/network/storage overhead? | start RunPod validation at 10 seconds, measure on the workload, then record the production default |
+| Q-9 | Does the deployed vLLM version count prefix-cached but unreferenced blocks in `kv_cache_usage_perc`? Gates the KV-retention finding. | vLLM source + RunPod test with prefix caching on/off |
+| Q-10 | For V1 with `--api-server-count > 1` and `--data-parallel-size > 1`, which process is the engine root and how are DP engines labeled in `/metrics`? (RunPod: NVML showed `VLLM::EngineCor`, not the API server.) | RunPod / hardware test |
+| Q-11 | Which Slurm mapping works on target clusters (cgroup v1/v2 path, environ access under the agent's privileges)? | test on a Slurm cluster |
+| Q-12 | Is per-process compute utilization available from NVML/amdsmi inside containers on target platforms? | `gpulens probe` on hardware |
