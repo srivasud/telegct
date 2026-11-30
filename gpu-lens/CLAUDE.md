@@ -33,6 +33,7 @@ tests/                pytest, runs without GPUs (GPULENS_BACKEND=fake)
 ```bash
 pip install -e ".[all]"            # dev install
 pytest -q                          # all tests, no GPU needed
+ruff format . && ruff check .      # pinned in [dev]; same checks as CI (gpu-lens job)
 gpulens simulate --hours 6         # fill ./gpulens-data with a synthetic fleet
 gpulens serve --port 8686          # collector + API + UI → http://localhost:8686/ui/
 gpulens probe                      # on a real GPU host: what the backend sees

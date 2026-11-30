@@ -21,21 +21,22 @@ import gzip
 import json
 import os
 import time
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from gpulens.store.base import Store
 from gpulens.store.local import LocalStore
 
 __all__ = [
-    "Store",
     "LocalStore",
+    "Store",
+    "decode_json",
+    "decode_rows",
+    "encode_json",
+    "encode_rows",
     "open_store",
     "sample_key",
     "snapshot_key",
-    "encode_rows",
-    "decode_rows",
-    "encode_json",
-    "decode_json",
 ]
 
 

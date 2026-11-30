@@ -11,6 +11,7 @@ PyTorch exposes HIP devices through the torch.cuda namespace).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import pickle
 from collections import defaultdict
@@ -23,13 +24,12 @@ _IGNORE = ("torch/", "gpulens/", "<frozen", "site-packages/torch")
 
 
 def _torch():
-    try:
+    # torch is optional, and a broken CUDA/ROCm install can raise anything on import.
+    with contextlib.suppress(Exception):
         import torch  # type: ignore
 
         if torch.cuda.is_available():
             return torch
-    except Exception:
-        pass
     return None
 
 
@@ -57,7 +57,7 @@ def stats() -> list[AllocatorStats]:
     for i in range(torch.cuda.device_count()):
         try:
             s = torch.cuda.memory_stats(i)
-        except Exception:  # pragma: no cover
+        except Exception:  # noqa: S112  # pragma: no cover - skip a device that errors
             continue
         out.append(
             AllocatorStats(

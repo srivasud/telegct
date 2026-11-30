@@ -24,7 +24,7 @@ class GcsStore(Store):
         self.bucket = storage.Client().bucket(bucket)
 
     @classmethod
-    def from_url(cls, url: str) -> "GcsStore":
+    def from_url(cls, url: str) -> GcsStore:
         u = urlparse(url)
         return cls(u.netloc, u.path)
 
@@ -46,13 +46,20 @@ class GcsStore(Store):
     def glob_uri(self, pattern: str) -> str:
         return f"gcs://{self.bucket_name}/{self._k(pattern)}"
 
-    def configure_duckdb(self, con) -> None:  # noqa: ANN001
+    def configure_duckdb(self, con) -> None:
         con.execute("INSTALL httpfs; LOAD httpfs;")
         key, secret = (
             os.environ.get("GPULENS_GCS_HMAC_KEY_ID"),
             os.environ.get("GPULENS_GCS_HMAC_SECRET"),
         )
         if key and secret:
+            # CREATE SECRET takes no bound parameters, so quote the values as literals.
             con.execute(
-                f"CREATE OR REPLACE SECRET gpulens_gcs (TYPE gcs, KEY_ID '{key}', SECRET '{secret}')"
+                "CREATE OR REPLACE SECRET gpulens_gcs "
+                f"(TYPE gcs, KEY_ID {_literal(key)}, SECRET {_literal(secret)})"
             )
+
+
+def _literal(value: str) -> str:
+    """SQL string literal: wrap in single quotes and double any embedded ones."""
+    return "'" + value.replace("'", "''") + "'"

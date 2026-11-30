@@ -40,7 +40,10 @@ def external(
         return [], "py-spy not installed; pip install py-spy for external thread dumps"
     cmd = [exe, "dump", "--pid", str(pid), "--json"] + (["--native"] if native else [])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        # argv list from shutil.which + an int pid; no shell, no user strings.
+        res = subprocess.run(  # noqa: S603
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        )
     except subprocess.TimeoutExpired:
         return [], "py-spy timed out"
     if res.returncode != 0:

@@ -10,6 +10,7 @@ NOTE: written against the amdsmi docs; validate on real hardware before a demo
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -50,10 +51,8 @@ class AmdBackend(GpuBackend):
             raise BackendUnavailable("amdsmi found no AMD GPUs")
 
     def close(self) -> None:  # pragma: no cover
-        try:
+        with contextlib.suppress(Exception):  # best-effort shutdown
             self.smi.amdsmi_shut_down()
-        except Exception:
-            pass
 
     # -- helpers -----------------------------------------------------------
     def _safe(self, fn: str, *args: Any, default: Any = None) -> Any:

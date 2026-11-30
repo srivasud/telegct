@@ -26,10 +26,10 @@ class GpuBackend(ABC):
     def processes(self) -> list[ProcessMem]:
         """Device memory used by each process on each GPU."""
 
-    def close(self) -> None:  # pragma: no cover - optional
+    def close(self) -> None:  # noqa: B027  # pragma: no cover - optional hook
         pass
 
-    def __enter__(self) -> "GpuBackend":
+    def __enter__(self) -> GpuBackend:
         return self
 
     def __exit__(self, *exc) -> None:

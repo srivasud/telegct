@@ -294,7 +294,7 @@ def simulate(
     cluster: str = "helios-lab",
     seed: int = 7,
 ) -> dict[str, int]:
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - deterministic demo data, not crypto
     fleet = _fleet(racks, trays, gpus_per_tray, total_gb, rng)
     col = Collector(hot, archive)
     steps = int(hours * 3600 / step_s)
