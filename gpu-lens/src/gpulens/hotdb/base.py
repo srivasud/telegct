@@ -52,6 +52,13 @@ SAMPLE_COLUMNS: list[tuple[str, str]] = [
     ("engine_id", "TEXT"),
     ("vllm_metrics_json", "TEXT"),
     ("gpu_mem_util_setting", "REAL"),
+    # engine rows (D-025): scrape outcome, endpoint and engine-root identity
+    ("vllm_scrape_status", "TEXT"),
+    ("vllm_metrics_url", "TEXT"),
+    ("engine_root_pid", "INTEGER"),
+    ("engine_root_start", "BIGINT"),
+    ("engine_gpu_uuids", "TEXT"),  # JSON array of GPU UUIDs under the engine root
+    ("model_name", "TEXT"),
     # derived at ingest: memory held by the process but not doing work
     # (allocator cache not handed to tensors, or unused vLLM KV pool)
     ("idle_bytes", "BIGINT"),
@@ -144,5 +151,5 @@ class HotStore(ABC):
         self, host: str | None = None, pid: int | None = None, limit: int = 200
     ) -> list[dict[str, Any]]: ...
 
-    def close(self) -> None:
+    def close(self) -> None:  # noqa: B027 - optional hook, default no-op
         pass

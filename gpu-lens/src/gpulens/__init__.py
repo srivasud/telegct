@@ -50,47 +50,10 @@ def attach(sink: Any = None, **kwargs: Any):
             _agent = None
         if _agent is None:
             from gpulens.agent import Agent
+            from gpulens.capture import vllm
 
-            if "vllm_metrics_owner" not in kwargs:
-                owner = os.environ.get("GPULENS_VLLM_METRICS_OWNER")
-                if owner is not None:
-                    normalized = owner.strip().lower()
-                    if normalized not in {
-                        "1",
-                        "true",
-                        "yes",
-                        "on",
-                        "0",
-                        "false",
-                        "no",
-                        "off",
-                    }:
-                        raise ValueError(
-                            "GPULENS_VLLM_METRICS_OWNER must be a boolean value"
-                        )
-                    kwargs["vllm_metrics_owner"] = normalized in {
-                        "1",
-                        "true",
-                        "yes",
-                        "on",
-                    }
-            if (
-                "vllm_metrics_url" not in kwargs
-                and "GPULENS_VLLM_METRICS_URL" in os.environ
-            ):
-                kwargs["vllm_metrics_url"] = os.environ["GPULENS_VLLM_METRICS_URL"]
-            if (
-                "vllm_engine_id" not in kwargs
-                and "GPULENS_VLLM_ENGINE_ID" in os.environ
-            ):
-                kwargs["vllm_engine_id"] = os.environ["GPULENS_VLLM_ENGINE_ID"]
-            if "vllm_interval" not in kwargs and "GPULENS_VLLM_INTERVAL" in os.environ:
-                try:
-                    kwargs["vllm_interval"] = float(os.environ["GPULENS_VLLM_INTERVAL"])
-                except ValueError as exc:
-                    raise ValueError(
-                        "GPULENS_VLLM_INTERVAL must be positive seconds"
-                    ) from exc
+            for key, value in vllm.env_options().items():
+                kwargs.setdefault(key, value)
             if "interval" not in kwargs and "GPULENS_INTERVAL" in os.environ:
                 try:
                     interval = float(os.environ["GPULENS_INTERVAL"])

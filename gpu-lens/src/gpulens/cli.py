@@ -1,8 +1,9 @@
 """gpulens command line.
 
-gpulens probe                       # what does the backend see on this host? (run this first on real GPUs)
+gpulens probe                       # what the backend sees on this host (run first on real GPUs)
 gpulens agent --mode node           # sample every GPU process on this host
 gpulens agent --mode node --device-only  # device rows alongside in-process workers
+gpulens agent --mode node --no-vllm      # skip vLLM engine discovery/scraping
 gpulens snapshot --pid 1234         # one-off allocation map / runtime attach
 gpulens collector                   # async ingest -> hot DB + archive
 gpulens api                         # backend API + micro-frontend UI
@@ -45,20 +46,53 @@ def _probe(a) -> None:
     )
 
 
+def agent_kwargs(a, environ=None) -> dict:
+    """Agent keyword arguments from CLI flags; ``GPULENS_VLLM_*`` fill unset flags.
+
+    Node mode discovers vLLM engines by default (D-025) unless ``--device-only``;
+    ``GPULENS_VLLM_METRICS_OWNER=false`` disables it, ``--vllm``/``--no-vllm`` win.
+    In process mode the same switch selects ``vllm_metrics_owner`` (off by default).
+    """
+    from gpulens.capture import vllm
+
+    env = vllm.env_options(environ)
+    enabled = a.vllm if a.vllm is not None else env.get("vllm_metrics_owner")
+    kw = {
+        "sink": a.store,
+        "mode": a.mode,
+        "interval": a.interval,
+        "flush_every": a.flush_every,
+        "device_only": a.device_only,
+        "vllm_interval": (
+            a.vllm_interval
+            if a.vllm_interval is not None
+            else env.get("vllm_interval", 10.0)
+        ),
+        "vllm_metrics_url": a.vllm_metrics_url or env.get("vllm_metrics_url"),
+        "vllm_engine_id": env.get("vllm_engine_id"),
+    }
+    if a.mode == "node":
+        kw["vllm_discovery"] = (
+            bool(enabled) if enabled is not None else not a.device_only
+        )
+    else:
+        kw["vllm_metrics_owner"] = bool(enabled)
+    return kw
+
+
 def _agent(a) -> None:
     from gpulens.agent import Agent
     from gpulens.backends import get_backend
 
-    ag = Agent(
-        backend=get_backend(a.backend),
-        sink=a.store,
-        mode=a.mode,
-        interval=a.interval,
-        flush_every=a.flush_every,
-        device_only=a.device_only,
-    ).start()
+    kw = agent_kwargs(a)
+    ag = Agent(backend=get_backend(a.backend), **kw).start()
     logging.info(
-        "gpulens agent (%s mode) -> %s every %.0fs", a.mode, a.store, a.interval
+        "gpulens agent (%s mode) -> %s every %.0fs; vLLM %s every %.0fs",
+        a.mode,
+        a.store,
+        a.interval,
+        "on" if kw.get("vllm_discovery") or kw.get("vllm_metrics_owner") else "off",
+        kw["vllm_interval"],
     )
     stop = lambda *_: (ag.stop(), sys.exit(0))  # noqa: E731
     signal.signal(signal.SIGTERM, stop)
@@ -153,6 +187,11 @@ def main(argv: list[str] | None = None) -> None:
         level=os.environ.get("GPULENS_LOG", "INFO"),
         format="%(asctime)s %(name)s %(message)s",
     )
+    a = build_parser().parse_args(argv)
+    a.fn(a)
+
+
+def build_parser() -> argparse.ArgumentParser:
     store_default = os.environ.get("GPULENS_STORE", "./gpulens-data/archive")
     hot_default = os.environ.get("GPULENS_HOTDB", "sqlite:///gpulens-data/hot.db")
     archive_default = os.environ.get("GPULENS_ARCHIVE", "./gpulens-data/archive")
@@ -184,6 +223,25 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="in node mode, emit device rows without duplicating attached workers' process rows",
     )
+    s.add_argument(
+        "--vllm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="discover and scrape vLLM engines (default: on in node mode unless "
+        "--device-only; env GPULENS_VLLM_METRICS_OWNER)",
+    )
+    s.add_argument(
+        "--vllm-interval",
+        type=float,
+        default=None,
+        help="vLLM /metrics scrape interval in seconds (default: 10; env GPULENS_VLLM_INTERVAL)",
+    )
+    s.add_argument(
+        "--vllm-metrics-url",
+        default=None,
+        help="scrape this single engine URL instead of the discovered root's port "
+        "(env GPULENS_VLLM_METRICS_URL)",
+    )
     s.set_defaults(fn=_agent)
 
     s = sub.add_parser("snapshot", help="capture an allocation map for a pid")
@@ -204,7 +262,8 @@ def main(argv: list[str] | None = None) -> None:
         ("serve", _serve, 8686),
     ):
         s = sub.add_parser(name)
-        s.add_argument("--host", default="0.0.0.0")
+        # Server components run in containers (deploy/docker-compose.yml relies on this).
+        s.add_argument("--host", default="0.0.0.0")  # noqa: S104
         s.add_argument("--port", type=int, default=port)
         s.add_argument("--hotdb", default=hot_default)
         s.add_argument("--archive", default=archive_default)
@@ -228,9 +287,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("source")
     s.add_argument("--to", required=True)
     s.set_defaults(fn=_import)
-
-    a = p.parse_args(argv)
-    a.fn(a)
+    return p
 
 
 if __name__ == "__main__":

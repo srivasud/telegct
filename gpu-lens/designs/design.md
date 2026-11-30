@@ -108,8 +108,13 @@ One small interface; everything vendor-specific stays behind it.
 ```python
 class GpuBackend(ABC):
     vendor: str
-    def devices(self) -> list[DeviceInfo]: ...     # index, uuid, name, pci_bus, total/used bytes, partitions, platform{}
-    def processes(self) -> list[ProcessMem]: ...   # pid, gpu_index, used_bytes, name
+
+    def devices(
+        self,
+    ) -> list[
+        DeviceInfo
+    ]: ...  # index, uuid, name, pci_bus, total/used bytes, partitions, platform{}
+    def processes(self) -> list[ProcessMem]: ...  # pid, gpu_index, used_bytes, name
 ```
 
 | Backend | Library | Notes |
@@ -145,16 +150,16 @@ In Phase 2, add provider-backed physical topology discovery for AMD and NVIDIA w
 
 **Engine ownership and aggregation.** vLLM endpoint metrics are engine-scoped unless their labels establish a narrower worker/GPU scope. Enable scraping on exactly one selected process per logical engine with `gpulens.attach(vllm_metrics_owner=True, ...)`; in a worker integration, select that owner explicitly (for example, the designated rank) and leave scraping disabled in other workers. Set a stable `vllm_engine_id` when the endpoint identity is not sufficient. The sampler preserves all metric labels in `vllm_metrics_json` and does not sum across them. Scalar summary fields are populated only when the endpoint exposes exactly one matching series; ambiguous multi-series metrics remain available in the raw labeled payload and their scalar summary is null until metric semantics are validated. Engine rows have `kind="engine"` and carry the resolved host/location plus engine identity. The designated owner's full snapshots also include the labeled `/metrics` series and normalized cache/request summary; non-owner worker snapshots do not scrape the shared endpoint. This is explicit configuration, not automatic leader election; deployment must avoid enabling more than one owner for an endpoint. The node agent's `--device-only` mode still skips process enumeration and does not itself scrape vLLM endpoints (P1-AG-17 remains partial).
 
-**Node-agent engine discovery (D-025, P1-AG-20).** Today `gpulens agent --mode node` never scrapes vLLM: the CLI does not set `vllm_metrics_owner`, and `GPULENS_VLLM_*` variables are read only by `attach()`. The planned behavior:
+**Node-agent engine discovery (D-025, P1-AG-20).** Before P1-AG-20, `gpulens agent --mode node` never scraped vLLM: the CLI did not set `vllm_metrics_owner`, and `GPULENS_VLLM_*` variables were read only by `attach()`. Implemented behavior (`capture/vllm.discover_engines`, `Agent.sample_engines_once`), run on its own thread every `vllm_interval` with a fresh process listing so new engines are found without waiting for the baseline sample:
 
 1. From the process rows of a sample, take every PID classified `vllm` (e.g. NVML reports `VLLM::EngineCor`).
 2. Walk `PPid` to the **engine root**: the top-most ancestor whose command line is vLLM (`vllm serve`, `vllm.entrypoints.*`, `dynamo.vllm`). Group child PIDs and their GPU UUIDs under that root.
-3. Read flags from the root's ancestry with `procinfo.vllm_flags`: `--port`, `--host`, `--gpu-memory-utilization`, `-tp/--tensor-parallel-size`, `-pp`, `--data-parallel-size`, model / `--served-model-name`.
+3. Read flags from the root's own command line with `procinfo.vllm_flags(root, depth=1)` (processes above the root are not vLLM; a wrapper's `--port` must not leak in): `--port`, `--host`, `--gpu-memory-utilization`, `-tp/--tensor-parallel-size`, `-pp`, `--data-parallel-size`, model / `--served-model-name`.
 4. Engine identity = `(machine_id, root_pid, root_start_ticks)` (`/etc/machine-id`; field 22 of `/proc/<pid>/stat`). A restart is a new engine.
-5. Scrape `http://<host or 127.0.0.1>:<port>/metrics` once per root per `vllm_interval`; skip roots with an attached-owner marker in `/tmp/gpulens/`.
+5. Scrape `http://<host or 127.0.0.1>:<port>/metrics` once per root per `vllm_interval`; an entrypoint without `--port` uses vLLM's own default 8000, and the URL scraped is recorded in `vllm_metrics_url`. If no vLLM entrypoint is visible the row has status `no_endpoint` and no URL is guessed. Skip engines where any pid from GPU process to root has an attached-owner marker `<pid>.vllm-owner` in `GPULENS_RUNTIME_DIR` (default `/tmp/gpulens/`), written by `attach(vllm_metrics_owner=True)`.
 6. Emit one `kind="engine"` row per attempt with `vllm_scrape_status`, root identity, `engine_gpu_uuids`, `model_name` (from the `model_name` label, else flags), flags, and the summarized series. Failures produce a row with status and null metrics, never silence.
 
-CLI: `--vllm/--no-vllm` (default on in node mode), `--vllm-interval` (default 10 s), `--vllm-metrics-url` (single-engine override). Environment variables match `attach()`.
+CLI: `--vllm/--no-vllm` (default on in node mode, off with `--device-only`), `--vllm-interval` (default 10 s), `--vllm-metrics-url` (single-engine override: scraped instead of the root's port; root fields are attached when exactly one engine is discovered). `GPULENS_VLLM_INTERVAL`, `GPULENS_VLLM_METRICS_URL`, `GPULENS_VLLM_ENGINE_ID` fill unset flags, and `GPULENS_VLLM_METRICS_OWNER=false` disables discovery; flags win. `vllm_metrics_owner=True` with `mode="node"` is rejected.
 
 **Capacity gap.** The vLLM `/metrics` implementation records occupancy fraction, request gauges, and the preemption counter (`vllm:num_preemptions_total`, with fallback to older `vllm:num_preemptions`) when each has an unambiguous series. A RunPod test on vLLM 0.34.0 confirmed these names and labels (`engine`, `model_name`); idle values were zero after one short request. `kv_pool_bytes` and `kv_used_bytes` remain null until a supported vLLM version's metrics or a validated capacity source provides pool size; `gpu_memory_utilization` is not used as a substitute.
 
@@ -238,8 +243,9 @@ Framework-free Web Components with Shadow DOM: `<gpu-lens-app>`, `<gpu-lens-heat
 | `kv_usage_frac, kv_pool_bytes, gpu_mem_util_setting` | vLLM |
 | `idle_bytes` *(derived at ingest)* | held but unused: `(1-kv_usage)×kv_pool` for vLLM, else `reserved−allocated` |
 | `kv_capacity_tokens` *(planned, P1-AG-22)* | `num_gpu_blocks × block_size` from `vllm:cache_config_info` labels; exact, no model config needed |
-| `vllm_scrape_status` *(planned, engine rows, D-025)* | `ok`, `refused`, `timeout`, `http_<code>`, `no_vllm_metrics`, `parse_error` |
-| `engine_root_pid, engine_root_start, engine_gpu_uuids, model_name` *(planned, engine rows)* | engine identity and engine → GPU mapping |
+| `vllm_scrape_status` *(engine rows, D-025)* | `ok`, `refused`, `timeout`, `http_<code>`, `no_vllm_metrics`, `parse_error`, `unreachable` (other network errors), `no_endpoint` (no entrypoint/port visible, or malformed override URL) |
+| `vllm_metrics_url` *(engine rows)* | URL scraped on that attempt; null for `no_endpoint` |
+| `engine_root_pid, engine_root_start, engine_gpu_uuids, model_name` *(engine rows; root fields set by node discovery)* | engine identity and engine → GPU mapping; `engine_gpu_uuids` is a JSON array |
 | `slurm_job_id, slurm_step_id` *(planned, D-027)* | Slurm attribution when known |
 
 **Do not sum `gpu_used_bytes` across rows.** The device value is repeated on every process row of the same GPU and timestamp; take device memory from `kind="device"` rows (or one row per `gpu_uuid, ts`).
