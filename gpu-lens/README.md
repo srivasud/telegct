@@ -33,6 +33,7 @@ Inside a PyTorch / vLLM process (adds allocation sites + OOM capture):
 
 ```python
 import gpulens
+
 gpulens.attach(
     sink="http://<collector>:8686",
     vllm_metrics_owner=True,  # enable on exactly one process per vLLM engine
@@ -90,6 +91,25 @@ gpulens.attach(
 ```
 
 Other workers should call `gpulens.attach()` without `vllm_metrics_owner=True`. The metrics owner emits separate `kind="engine"` rows. Metric labels are retained; scalar summaries are set only for unambiguous series. KV pool capacity and used bytes remain unavailable until a version-supported capacity source is validated. vLLM metric samples are collected at `vllm_interval` and flushed independently at `flush_every` (60 seconds by default); neither requires a Prometheus server.
+
+### Node agent: vLLM engines without code changes
+
+`gpulens agent --mode node` discovers vLLM engines from the GPU processes it already sees
+(e.g. `VLLM::EngineCore`), walks up to the engine's API server, reads `--port`/`--host`
+from that process, and scrapes each engine once per `--vllm-interval` (default 10 s).
+Every attempt writes a `kind="engine"` row with `vllm_scrape_status` (`ok`, `refused`,
+`timeout`, `http_<code>`, `no_vllm_metrics`, `parse_error`, `unreachable`, `no_endpoint`),
+so a broken scrape is visible as data. Engines that already have an attached
+`vllm_metrics_owner` are skipped.
+
+```bash
+gpulens agent --mode node --interval 10                  # discovery on by default
+gpulens agent --mode node --vllm-metrics-url http://127.0.0.1:8001/metrics  # one engine
+gpulens agent --mode node --no-vllm                      # device/process rows only
+```
+
+`GPULENS_VLLM_INTERVAL`, `GPULENS_VLLM_METRICS_URL` and `GPULENS_VLLM_ENGINE_ID` set the
+same options; `GPULENS_VLLM_METRICS_OWNER=false` turns discovery off.
 
 ## Current prototype stack (SQLite + MinIO)
 

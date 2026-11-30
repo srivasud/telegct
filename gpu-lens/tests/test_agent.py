@@ -255,7 +255,7 @@ def test_vllm_snapshot_contains_cache_summary_and_labeled_metrics(
     monkeypatch.setattr(
         vllm,
         "scrape",
-        lambda _url: vllm.parse_metrics(
+        lambda _url, timeout=2.0: vllm.parse_metrics(
             'vllm:kv_cache_usage_perc{engine="0"} 0.4\n'
             'vllm:num_requests_running{engine="0"} 2\n'
         ),
@@ -283,7 +283,7 @@ def test_vllm_snapshot_contains_cache_summary_and_labeled_metrics(
 def test_non_owner_snapshot_does_not_scrape_shared_vllm_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(procinfo, "classify", lambda _pid: "vllm")
 
-    def unexpected_scrape(_url):
+    def unexpected_scrape(_url, timeout=2.0):
         raise AssertionError("non-owner must not scrape the engine endpoint")
 
     monkeypatch.setattr(vllm, "scrape", unexpected_scrape)

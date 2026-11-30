@@ -9,7 +9,7 @@ import os
 
 from gpulens.backends.base import BackendUnavailable, GpuBackend
 
-__all__ = ["GpuBackend", "BackendUnavailable", "get_backend"]
+__all__ = ["BackendUnavailable", "GpuBackend", "get_backend"]
 
 
 def _make(name: str) -> GpuBackend:

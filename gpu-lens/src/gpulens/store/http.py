@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import urllib.request
+from urllib.parse import urlsplit
 
 from gpulens.store.base import Store
 
@@ -18,12 +19,14 @@ class HttpStore(Store):
     def __init__(
         self, base_url: str, token: str | None = None, timeout: float = 10.0
     ) -> None:
+        if urlsplit(base_url).scheme not in ("http", "https"):
+            raise ValueError(f"collector URL must be http(s): {base_url!r}")
         self.base = base_url.rstrip("/")
         self.token = token or os.environ.get("GPULENS_COLLECTOR_TOKEN")
         self.timeout = timeout
 
     def put(self, key: str, data: bytes) -> None:
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310 - scheme checked in __init__
             f"{self.base}/ingest/{key}", data=data, method="PUT"
         )
         req.add_header("Content-Type", "application/octet-stream")

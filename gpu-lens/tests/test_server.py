@@ -69,9 +69,10 @@ def test_collector_ingest_paths(hot, tmp_store):
 def test_collector_backpressure(hot):
     app = create_collector_app(hot, None, queue_size=1)
     col = app.state.collector
-    from gpulens.server.collector import Item
     import pytest
     from fastapi import HTTPException
+
+    from gpulens.server.collector import Item
 
     col.offer(Item("blob", "samples/x", b""))
     with pytest.raises(HTTPException) as e:

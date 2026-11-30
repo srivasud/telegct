@@ -120,7 +120,9 @@ class Collector:
             self.stats.received += 1
         except asyncio.QueueFull:
             self.stats.rejected += 1
-            raise HTTPException(503, "collector busy", headers={"Retry-After": "5"})
+            raise HTTPException(
+                503, "collector busy", headers={"Retry-After": "5"}
+            ) from None
 
     def classify(self, key: str, data: bytes) -> Item:
         if not _valid_key(key):

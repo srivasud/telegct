@@ -7,6 +7,7 @@ location resolver can use it.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -34,10 +35,8 @@ class NvidiaBackend(GpuBackend):
             raise BackendUnavailable("NVML found no GPUs")
 
     def close(self) -> None:  # pragma: no cover
-        try:
+        with contextlib.suppress(Exception):  # best-effort shutdown
             self.nv.nvmlShutdown()
-        except Exception:
-            pass
 
     def _safe(self, fn: str, *args: Any, default: Any = None) -> Any:
         f = getattr(self.nv, fn, None)

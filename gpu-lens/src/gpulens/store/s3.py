@@ -36,7 +36,7 @@ class S3Store(Store):
         )
 
     @classmethod
-    def from_url(cls, url: str) -> "S3Store":
+    def from_url(cls, url: str) -> S3Store:
         u = urlparse(url)
         return cls(u.netloc, u.path)
 
@@ -61,7 +61,7 @@ class S3Store(Store):
     def glob_uri(self, pattern: str) -> str:
         return f"s3://{self.bucket}/{self._k(pattern)}"
 
-    def configure_duckdb(self, con) -> None:  # noqa: ANN001
+    def configure_duckdb(self, con) -> None:
         con.execute("INSTALL httpfs; LOAD httpfs;")
         creds = (
             self.client._request_signer._credentials

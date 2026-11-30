@@ -33,6 +33,7 @@ tests/                pytest, runs without GPUs (GPULENS_BACKEND=fake)
 ```bash
 pip install -e ".[all]"            # dev install
 pytest -q                          # all tests, no GPU needed
+ruff format . && ruff check .      # pinned in [dev]; same checks as CI (gpu-lens job)
 gpulens simulate --hours 6         # fill ./gpulens-data with a synthetic fleet
 gpulens serve --port 8686          # collector + API + UI → http://localhost:8686/ui/
 gpulens probe                      # on a real GPU host: what the backend sees
@@ -53,6 +54,8 @@ docker compose -f deploy/docker-compose.yml up --build
 - **Packaging (D-020):** keep the workload-side agent SDK independently installable and dependency-light; collector and read API/UI are separate server components. Keep the wire/schema contract versioned. See P1-OPS-08.
 - **Multi-worker sampling (D-021):** attach SDK once per worker after process startup; process mode emits only that worker's rows. One node agent emits host device rows; use `--device-only` when workers are attached. Do not initialize only in a pre-fork master. See P1-AG-16.
 - **vLLM capture (D-023):** the SDK scrapes vLLM's Prometheus-format `/metrics` directly; no Prometheus server is required. Set `vllm_metrics_owner=True` on exactly one selected process per engine. Preserve labeled series and do not sum ambiguous labels. vLLM sampling defaults to 10 seconds, separately from baseline sampling and flushing. KV-cache capacity bytes remain unknown until validated. See P1-AG-08/09/17/18.
+- **Node-agent vLLM discovery (D-025, proposed):** in node mode, map `vllm` process rows to their engine root, read flags from the root (never the agent's own command line), scrape each root once per `vllm_interval`, and write `vllm_scrape_status` on every attempt. Never fall back silently to a default URL. See P1-AG-20/21/22.
+- **Intelligence (D-026–D-030, proposed):** every recommendation maps to a findings-catalog entry with threshold, duration, evidence and estimated saving; Slurm integration is advisory before enforcement; flow attribution uses request rows that never contain prompt/completion text; model-owner reports use runtime metrics only.
 - **Diagnostic snapshots (D-024):** attached process agents capture PyTorch allocator metadata and Python thread stacks every 300 seconds by default, configurable with `snapshot_interval` / `GPULENS_SNAPSHOT_INTERVAL` or disabled with `snapshot_interval=None`. Keep these captures distinct from lightweight samples; only the designated vLLM owner includes endpoint metrics in its snapshots. Measure snapshot overhead and volume on hardware. See P1-AG-19.
 - **Schema changes**: sample rows and snapshot docs carry `v` (`model.SCHEMA_VERSION`). Additive changes keep the version; breaking changes bump it and the collector must accept both during transition.
 - **UI**: keep it framework-free Web Components with Shadow DOM; colours via `--gl-*` variables; every chart needs hover tooltips and a legend for ≥ 2 series; sequential (blue ramp) for heat maps — never rainbow.

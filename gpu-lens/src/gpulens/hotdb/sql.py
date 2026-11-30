@@ -56,7 +56,7 @@ class SqlHotStore(HotStore):
         cur = self.conn.cursor()
         cur.execute(self._sql(q), params or {})
         cols = [c[0] for c in cur.description] if cur.description else []
-        return [dict(zip(cols, r)) for r in cur.fetchall()]
+        return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
     # -- schema ----------------------------------------------------------------
     def _init_schema(self) -> None:
@@ -88,8 +88,9 @@ class SqlHotStore(HotStore):
         if not rows:
             return 0
         names = [n for n, _ in SAMPLE_COLUMNS]
+        placeholders = ", ".join(":" + n for n in names)
         q = self._sql(
-            f"INSERT INTO samples ({', '.join(names)}) VALUES ({', '.join(':' + n for n in names)})"
+            f"INSERT INTO samples ({', '.join(names)}) VALUES ({placeholders})"
         )
         data = []
         for r in rows:
@@ -103,8 +104,9 @@ class SqlHotStore(HotStore):
 
     def insert_snapshot(self, meta: dict[str, Any]) -> None:
         names = [n for n, _ in SNAPSHOT_COLUMNS]
+        placeholders = ", ".join(":" + n for n in names)
         q = self._sql(
-            f"INSERT INTO snapshots ({', '.join(names)}) VALUES ({', '.join(':' + n for n in names)})"
+            f"INSERT INTO snapshots ({', '.join(names)}) VALUES ({placeholders})"
         )
         with self._wlock:
             self.conn.cursor().execute(q, {n: meta.get(n) for n in names})
@@ -200,7 +202,8 @@ class SqlHotStore(HotStore):
             f"""SELECT {ent} AS ent, MAX({label}) AS label, MAX(workload) AS workload,
                                     MAX(rack) AS rack, MAX(tray) AS tray, MAX(host) AS host,
                                     MAX(gpu_uuid) AS gpu_uuid, MAX(pid) AS pid
-                             FROM samples WHERE kind = '{kind}' AND ts >= :start AND ts < :end {filt}
+                             FROM samples WHERE kind = '{kind}'
+                               AND ts >= :start AND ts < :end {filt}
                              GROUP BY {ent} ORDER BY {ent}""",
             p,
         )
@@ -246,8 +249,9 @@ class SqlHotStore(HotStore):
         if gpu_uuid:
             filt, p["gpu_uuid"] = " AND gpu_uuid = :gpu_uuid", gpu_uuid
         return self._q(
-            f"""SELECT ts, gpu_uuid, slot, proc_used_bytes, alloc_reserved_bytes, alloc_allocated_bytes,
-                       kv_usage_frac, kv_pool_bytes, idle_bytes, gpu_used_bytes, gpu_total_bytes
+            f"""SELECT ts, gpu_uuid, slot, proc_used_bytes,
+                       alloc_reserved_bytes, alloc_allocated_bytes, kv_usage_frac,
+                       kv_pool_bytes, idle_bytes, gpu_used_bytes, gpu_total_bytes
                 FROM samples WHERE kind = 'process' AND host = :host AND pid = :pid
                   AND ts >= :start AND ts < :end {filt} ORDER BY ts""",
             p,
@@ -261,10 +265,12 @@ class SqlHotStore(HotStore):
                       MAX(rack) AS rack, MAX(tray) AS tray, MAX(slot) AS slot,
                       MAX(alloc_allocated_bytes) IS NOT NULL AS has_alloc,
                       COUNT(*) AS n, MIN(ts) AS t0, MAX(ts) AS t1,
-                      SUM(x) AS sx, SUM(y) AS sy, SUM(x * x) AS sxx, SUM(x * y) AS sxy, SUM(y * y) AS syy,
+                      SUM(x) AS sx, SUM(y) AS sy,
+                      SUM(x * x) AS sxx, SUM(x * y) AS sxy, SUM(y * y) AS syy,
                       MAX(gpu_total_bytes) AS gpu_total_bytes
                FROM (SELECT *, (ts - :start) AS x,
-                            CAST(COALESCE(alloc_allocated_bytes, proc_used_bytes) AS REAL) / 1073741824.0 AS y
+                            CAST(COALESCE(alloc_allocated_bytes, proc_used_bytes) AS REAL)
+                              / 1073741824.0 AS y
                      FROM samples WHERE kind = 'process' AND ts >= :start AND ts < :end) s
                GROUP BY host, pid, gpu_uuid HAVING COUNT(*) >= 5""",
             {"start": start, "end": end},
@@ -280,11 +286,12 @@ class SqlHotStore(HotStore):
 
     def vllm_usage(self, start: float, end: float) -> list[dict[str, Any]]:
         return self._q(
-            """SELECT host, pid, gpu_uuid, engine_id, MAX(proc_name) AS proc_name, MAX(rack) AS rack,
-                      MAX(tray) AS tray, MAX(slot) AS slot,
+            """SELECT host, pid, gpu_uuid, engine_id, MAX(proc_name) AS proc_name,
+                      MAX(rack) AS rack, MAX(tray) AS tray, MAX(slot) AS slot,
                       MAX(kv_usage_frac) AS kv_peak, AVG(kv_usage_frac) AS kv_avg,
                       MAX(kv_pool_bytes) AS kv_pool_bytes, MAX(gpu_mem_util_setting) AS gmu,
-                      MAX(proc_used_bytes) AS proc_used_bytes, MAX(gpu_total_bytes) AS gpu_total_bytes,
+                      MAX(proc_used_bytes) AS proc_used_bytes,
+                      MAX(gpu_total_bytes) AS gpu_total_bytes,
                       COUNT(*) AS n
                FROM samples WHERE ((kind = 'process' AND workload = 'vllm') OR kind = 'engine')
                  AND kv_usage_frac IS NOT NULL

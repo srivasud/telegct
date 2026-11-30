@@ -17,7 +17,7 @@ nvidia = ["nvidia-ml-py>=12.535"]
 s3 = ["boto3>=1.28"]                # AWS S3, MinIO, any S3-compatible store
 gcs = ["google-cloud-storage>=2.10"]
 viewer = ["fastapi>=0.110", "uvicorn>=0.27", "duckdb>=1.0", "boto3>=1.28"]
-dev = ["pytest>=8", "httpx>=0.27"]
+dev = ["pytest>=8", "httpx>=0.27", "ruff==0.17.6"]  # ruff pinned: rules must not drift
 all = ["gpu-lens[s3,gcs,viewer,dev]"]
 
 [project.scripts]
@@ -32,3 +32,23 @@ gpulens = ["server/static/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+# Mirrors collector/pyproject.toml's rule set; line length stays at 88, the width the
+# code is formatted at. Pinned here so results don't depend on ruff's built-in defaults.
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+extend-exclude = [".venv", "gpulens-data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "S", "C4", "SIM", "RUF"]
+ignore = ["S101"]  # asserts are fine; tests use them
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S104", "S105", "S106", "S108"]  # fixture hosts, fake secrets, /tmp
+# Interpolated SQL here is identifiers only (SAMPLE_COLUMNS, allowlisted LEVELS/METRICS,
+# _ENTITY); every user-supplied value is a bound :param.
+"src/gpulens/hotdb/sql.py" = ["S608"]
+
+[tool.ruff.lint.pycodestyle]
+max-line-length = 100  # same limit as collector; the formatter wraps code at 88

@@ -16,6 +16,7 @@ being dropped; ``gpulens import`` replays the spool into a collector later.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import logging
 import math
 import os
@@ -33,7 +34,14 @@ from gpulens.model import Sample, Snapshot, now
 from gpulens.topology import LocationResolver
 
 log = logging.getLogger("gpulens")
-MARKER_DIR = os.environ.get("GPULENS_RUNTIME_DIR", "/tmp/gpulens")
+# Per-host runtime markers; override with GPULENS_RUNTIME_DIR (e.g. /run/gpulens).
+MARKER_DIR = os.environ.get("GPULENS_RUNTIME_DIR", "/tmp/gpulens")  # noqa: S108
+OWNER_MARKER_SUFFIX = ".vllm-owner"
+
+
+def owner_marker(pid: int) -> str:
+    """Marker an attached vLLM metrics owner writes so node agents skip its engine."""
+    return os.path.join(MARKER_DIR, f"{pid}{OWNER_MARKER_SUFFIX}")
 
 
 class Agent:
@@ -58,17 +66,31 @@ class Agent:
         vllm_interval: float = 10.0,
         vllm_metrics_url: str | None = None,
         vllm_engine_id: str | None = None,
+        vllm_discovery: bool = False,
+        vllm_timeout: float = 2.0,
     ) -> None:
         for name, value in (
             ("interval", interval),
             ("flush_every", flush_every),
             ("vllm_interval", vllm_interval),
             ("snapshot_interval", snapshot_interval),
+            ("vllm_timeout", vllm_timeout),
         ):
             if value is not None and (not math.isfinite(value) or value <= 0):
                 raise ValueError(f"{name} must be greater than zero")
         if device_only and mode != "node":
             raise ValueError("device_only is only supported in node mode")
+        if vllm_metrics_owner and mode == "node":
+            # The node agent's own command line says nothing about any engine (D-025).
+            raise ValueError(
+                "vllm_metrics_owner is a process-mode setting; use vllm_discovery in node mode"
+            )
+        if vllm_discovery and mode != "node":
+            raise ValueError("vllm_discovery is only supported in node mode")
+        if vllm_discovery and device_only:
+            raise ValueError(
+                "vllm_discovery needs process enumeration; not with device_only"
+            )
         self.backend = backend or get_backend()
         self.sink = (
             st.open_store(sink)
@@ -83,16 +105,26 @@ class Agent:
         self.snapshot_interval = snapshot_interval
         self.pid = os.getpid()
         self.vllm_metrics_owner = vllm_metrics_owner
+        self.vllm_discovery = vllm_discovery
         self.vllm_interval = vllm_interval
+        self.vllm_timeout = vllm_timeout
         vllm_engine_id = vllm_engine_id or os.environ.get("GPULENS_VLLM_ENGINE_ID")
-        self.vllm_metrics_url = (
-            vllm.metrics_url(self.pid, vllm_metrics_url) if vllm_metrics_owner else None
-        )
-        self.vllm_engine_id = (
-            vllm.engine_id(self.vllm_metrics_url, vllm_engine_id)
-            if self.vllm_metrics_url
-            else None
-        )
+        if vllm_discovery:
+            # Single-engine override only; otherwise URLs come from engine roots.
+            self.vllm_metrics_url = vllm_metrics_url
+            self.vllm_engine_id = vllm_engine_id if vllm_metrics_url else None
+        else:
+            self.vllm_metrics_url = (
+                vllm.metrics_url(self.pid, vllm_metrics_url)
+                if vllm_metrics_owner
+                else None
+            )
+            self.vllm_engine_id = (
+                vllm.engine_id(self.vllm_metrics_url, vllm_engine_id)
+                if self.vllm_metrics_url
+                else None
+            )
+        self._vllm_last_status: dict[str, str] = {}
         self._vllm_gpu_memory_utilization = None
         if vllm_metrics_owner and mode == "process":
             setting = procinfo.vllm_flags(self.pid).get("gpu-memory-utilization")
@@ -164,23 +196,100 @@ class Agent:
             or self.vllm_engine_id is None
         ):
             return None
-        try:
-            series = vllm.scrape(self.vllm_metrics_url)
-        except (OSError, ValueError):
-            log.exception(
-                "gpulens vLLM metrics scrape failed for engine %s", self.vllm_engine_id
-            )
-            return None
+        result = vllm.scrape_status(self.vllm_metrics_url, self.vllm_timeout)
+        self._note_status(self.vllm_engine_id, self.vllm_metrics_url, result.status)
         row = vllm.engine_row(
             now(),
             self.resolver.resolve(),
             self.vllm_engine_id,
-            series,
+            result.series,
             self._vllm_gpu_memory_utilization,
+            status=result.status,
+            metrics_url=self.vllm_metrics_url,
+            model=vllm.model_name(result.series, {}),
         )
         with self._lock:
             self._rows.append(row)
         return row
+
+    def sample_engines_once(self) -> list[dict[str, object]]:
+        """Node mode (D-025): discover vLLM engine roots from GPU processes, scrape
+        each root once, and buffer one engine row per attempt (failures included)."""
+        if not self.vllm_discovery:
+            return []
+        devices = {d.index: d for d in self.backend.devices()}
+        found = vllm.discover_engines(
+            [
+                (p.pid, devices[p.gpu_index].uuid if p.gpu_index in devices else "")
+                for p in self.backend.processes()
+                if procinfo.classify(p.pid) == "vllm"
+            ]
+        )
+        engines = [e for e in found if not _has_attached_owner(e)]
+        targets: list[tuple[vllm.EngineRoot | None, str | None]]
+        if self.vllm_metrics_url:
+            if found and not engines:
+                return []  # the only engines already have attached owners
+            if len(engines) > 1:
+                log.warning(
+                    "gpulens: %d vLLM engines found but --vllm-metrics-url names one; "
+                    "engine root fields left empty",
+                    len(engines),
+                )
+            targets = [
+                (engines[0] if len(engines) == 1 else None, self.vllm_metrics_url)
+            ]
+        else:
+            targets = [
+                (
+                    e,
+                    vllm.endpoint_url(e.flags)
+                    if e.is_entrypoint or e.flags.get("port")
+                    else None,
+                )
+                for e in engines
+            ]
+        machine = procinfo.machine_id()
+        loc = self.resolver.resolve()
+        rows: list[dict[str, object]] = []
+        for root, url in targets:
+            ts = now()
+            result = (
+                vllm.scrape_status(url, self.vllm_timeout)
+                if url
+                else vllm.ScrapeResult(vllm.STATUS_NO_ENDPOINT)
+            )
+            if self.vllm_engine_id:
+                eid = self.vllm_engine_id
+            elif root is not None:
+                eid = root.engine_id(machine)
+            else:
+                eid = _url_engine_id(url)
+            self._note_status(eid, url, result.status)
+            flags = root.flags if root else {}
+            rows.append(
+                vllm.engine_row(
+                    ts,
+                    loc,
+                    eid,
+                    result.series,
+                    vllm.gpu_memory_utilization(flags),
+                    status=result.status,
+                    metrics_url=url,
+                    root=root,
+                    model=vllm.model_name(result.series, flags),
+                )
+            )
+        with self._lock:
+            self._rows.extend(rows)
+        return rows
+
+    def _note_status(self, engine: str | None, url: str | None, status: str) -> None:
+        """Log scrape failures on status change only; every attempt is still a row."""
+        key = engine or url or ""
+        if self._vllm_last_status.get(key) != status and status != vllm.STATUS_OK:
+            log.warning("gpulens vLLM scrape of %s (%s): %s", engine, url, status)
+        self._vllm_last_status[key] = status
 
     def _check_triggers(self, samples: list[Sample]) -> None:
         for s in samples:
@@ -235,13 +344,15 @@ class Agent:
             thr = threads.in_process()
             if not self._history_on:
                 notes.append(
-                    "allocation stacks unavailable: allocator history not enabled or torch not present"
+                    "allocation stacks unavailable: allocator history not enabled "
+                    "or torch not present"
                 )
         else:
             segments, sites, alloc = [], [], []
             thr, err = threads.external(pid)
             notes.append(
-                "external snapshot: device-level memory only (attach the agent in-process for allocation sites)"
+                "external snapshot: device-level memory only "
+                "(attach the agent in-process for allocation sites)"
             )
             if err:
                 notes.append(err)
@@ -328,7 +439,10 @@ class Agent:
     def _vllm_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                self.sample_vllm_once()
+                if self.vllm_discovery:
+                    self.sample_engines_once()
+                else:
+                    self.sample_vllm_once()
             except Exception:
                 log.exception("gpulens vLLM sampling failed")
             self._stop.wait(self.vllm_interval)
@@ -343,7 +457,7 @@ class Agent:
             except Exception:
                 log.exception("gpulens periodic snapshot failed")
 
-    def start(self) -> "Agent":
+    def start(self) -> Agent:
         if self._thread:
             return self
         self._thread = threading.Thread(
@@ -354,7 +468,14 @@ class Agent:
             target=self._flush_loop, name="gpulens-flusher", daemon=True
         )
         self._flush_thread.start()
-        if self.vllm_metrics_owner:
+        if self.mode == "process" and self.vllm_metrics_owner:
+            try:
+                os.makedirs(MARKER_DIR, exist_ok=True)
+                with open(owner_marker(self.pid), "w") as f:
+                    f.write(self.vllm_engine_id or "")
+            except OSError:
+                log.warning("gpulens: cannot write vLLM owner marker in %s", MARKER_DIR)
+        if self.vllm_metrics_owner or self.vllm_discovery:
             self._vllm_thread = threading.Thread(
                 target=self._vllm_loop, name="gpulens-vllm-metrics", daemon=True
             )
@@ -388,10 +509,12 @@ class Agent:
         self._thread = self._flush_thread = self._vllm_thread = None
         self._snapshot_thread = None
         self.flush()
-        try:
-            os.unlink(os.path.join(MARKER_DIR, f"{self.pid}.agent"))
-        except OSError:
-            pass
+        for marker in (
+            os.path.join(MARKER_DIR, f"{self.pid}.agent"),
+            owner_marker(self.pid),
+        ):
+            with contextlib.suppress(OSError):
+                os.unlink(marker)
 
     def _install_hooks(self) -> None:
         # 1) on-demand: kill -USR2 <pid>  (or `gpulens snapshot --pid <pid>`)
@@ -410,7 +533,7 @@ class Agent:
         # 2) OOM: capture the allocation map before the process dies
         prev_hook = sys.excepthook
 
-        def hook(etype, value, tb):  # noqa: ANN001
+        def hook(etype, value, tb):
             if _is_oom(value):
                 try:
                     self.snapshot("oom")
@@ -422,12 +545,23 @@ class Agent:
         sys.excepthook = hook
         prev_thread_hook = threading.excepthook
 
-        def thread_hook(args):  # noqa: ANN001
+        def thread_hook(args):
             if _is_oom(args.exc_value):
                 self.snapshot("oom")
             prev_thread_hook(args)
 
         threading.excepthook = thread_hook
+
+
+def _has_attached_owner(engine: vllm.EngineRoot) -> bool:
+    return any(os.path.exists(owner_marker(pid)) for pid in engine.chain)
+
+
+def _url_engine_id(url: str | None) -> str:
+    try:
+        return vllm.engine_id(url or "")
+    except ValueError:
+        return url or "unknown"
 
 
 def _is_oom(exc: BaseException | None) -> bool:
@@ -438,19 +572,16 @@ def _is_oom(exc: BaseException | None) -> bool:
 
 
 def _versions() -> dict[str, str]:
+    # Best effort: a broken optional install must never stop the agent (D-011).
     v = {"python": sys.version.split()[0]}
-    try:
+    with contextlib.suppress(Exception):
         import gpulens
 
         v["gpulens"] = gpulens.__version__
-    except Exception:
-        pass
-    try:
+    with contextlib.suppress(Exception):
         import torch  # type: ignore
 
         v["torch"] = torch.__version__
         v["hip"] = str(getattr(torch.version, "hip", "") or "")
         v["cuda"] = str(getattr(torch.version, "cuda", "") or "")
-    except Exception:
-        pass
     return v

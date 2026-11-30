@@ -59,7 +59,9 @@ def test_engine_row_has_engine_scope_and_serialized_source_metrics():
 
 
 def test_agent_scrapes_and_persists_engine_row(tmp_path, monkeypatch):
-    monkeypatch.setattr(vllm, "scrape", lambda _: vllm.parse_metrics(METRICS))
+    monkeypatch.setattr(
+        vllm, "scrape", lambda _url, timeout=2.0: vllm.parse_metrics(METRICS)
+    )
     archive = st.LocalStore(str(tmp_path / "archive"))
     agent = Agent(
         backend=FakeBackend(),
@@ -101,7 +103,7 @@ def test_vllm_metrics_are_scraped_on_independent_thread(tmp_path, monkeypatch):
     scrape_count = 0
     scraped = threading.Event()
 
-    def fake_scrape(_):
+    def fake_scrape(_url, timeout=2.0):
         nonlocal scrape_count
         scrape_count += 1
         scraped.set()
@@ -130,7 +132,9 @@ def test_vllm_metrics_are_scraped_on_independent_thread(tmp_path, monkeypatch):
 
 
 def test_vllm_rows_are_queryable_from_hot_store(hot, monkeypatch):
-    monkeypatch.setattr(vllm, "scrape", lambda _: vllm.parse_metrics(METRICS))
+    monkeypatch.setattr(
+        vllm, "scrape", lambda _url, timeout=2.0: vllm.parse_metrics(METRICS)
+    )
     agent = Agent(
         backend=FakeBackend(),
         mode="process",

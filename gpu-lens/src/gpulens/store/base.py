@@ -21,5 +21,5 @@ class Store(ABC):
         """A URI DuckDB can read for ``pattern`` (e.g. 'samples/**/*.jsonl.gz')."""
         raise NotImplementedError(f"{type(self).__name__} cannot be queried directly")
 
-    def configure_duckdb(self, con) -> None:  # noqa: ANN001 - duckdb connection
+    def configure_duckdb(self, con) -> None:  # noqa: B027 - optional hook
         """Install/load extensions and credentials DuckDB needs to read this store."""

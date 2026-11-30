@@ -133,6 +133,13 @@ class Sample:
             "engine_id": None,
             "vllm_metrics_json": None,
             "gpu_mem_util_setting": None,
+            # engine rows only (D-025); null on device/process rows
+            "vllm_scrape_status": None,
+            "vllm_metrics_url": None,
+            "engine_root_pid": None,
+            "engine_root_start": None,
+            "engine_gpu_uuids": None,
+            "model_name": None,
         }
         if self.alloc:
             row.update(

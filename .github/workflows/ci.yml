@@ -22,3 +22,22 @@ jobs:
       - run: uv run ruff check .
       - run: uv run mypy
       - run: uv run pytest -m "not integration"
+
+  gpu-lens:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]  # requires-python >= 3.10; 3.12 is the dev default
+    defaults:
+      run:
+        working-directory: gpu-lens
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: gpu-lens/uv.lock
+      - run: uv sync --frozen --extra all --python ${{ matrix.python }}
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen pytest -q
