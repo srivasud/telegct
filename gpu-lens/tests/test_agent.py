@@ -392,3 +392,29 @@ def test_vllm_metrics_parse():
     assert series[0].name == "vllm:kv_cache_usage_perc"
     assert series[0].labels == {"engine": "0"} and series[0].value == 0.42
     assert series[1].labels == {"a": "b"} and series[1].value == 3
+
+
+def test_agent_imports_without_a_toml_parser(tmp_path, monkeypatch, caplog):
+    """Python 3.10 without tomli: the agent must still start (D-011); only an
+    inventory file is skipped, with a warning."""
+    import importlib
+    import sys
+
+    import gpulens.topology as topology
+
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", None)
+    try:
+        reloaded = importlib.reload(topology)
+        assert reloaded.tomllib is None
+        inventory = tmp_path / "inventory.toml"
+        inventory.write_text('[hosts."h"]\nrack = "R1"\n')
+
+        assert reloaded.load_inventory(None) == {}
+        assert reloaded.load_inventory(str(inventory)) == {}
+        assert "tomli" in caplog.text
+        loc = reloaded.LocationResolver(str(inventory), hostname="h").resolve()
+        assert loc.host == "h"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(topology)

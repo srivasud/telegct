@@ -24,6 +24,8 @@ LOAD_SECONDS=${LOAD_SECONDS:-300}
 CONCURRENCY=${CONCURRENCY:-8}
 BENCH_SECONDS=${BENCH_SECONDS:-180}
 PHASES=${PHASES:-ABC}
+IDLE_SECONDS=${IDLE_SECONDS:-60}         # idle windows before/after load
+RESULT_DIR=${RESULT_DIR:-/root}
 
 case "$WORK" in
   /workspace|/workspace/*) echo "refusing: $WORK is on the persistent volume" >&2; exit 2 ;;
@@ -31,7 +33,7 @@ esac
 
 if [[ "${1:-}" == "--cleanup" ]]; then
   rm -rf "$WORK" "$KIT_DIR" "$KIT_DIR.tar.gz" /root/runpod-kit.tar.gz
-  rm -f /root/gpulens-results-*.tar.gz
+  rm -f "$RESULT_DIR"/gpulens-results-*.tar.gz
   echo "removed $WORK, the kit and result archives. Now TERMINATE the pod (not stop)."
   exit 0
 fi
@@ -48,10 +50,25 @@ PIDS=()
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$OUT/run.log"; }
 gpulens() { python3 -m gpulens.cli "$@"; }
 
-cleanup_procs() {
+PACKED=""
+pack() {  # always runs on exit, so a failed phase never loses earlier results
+  [[ -n "$PACKED" ]] && return 0
+  PACKED=1
   for pid in "${PIDS[@]:-}"; do [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null || true; done
+  local stamp result
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  result=$RESULT_DIR/gpulens-results-$stamp.tar.gz
+  tar -czf "$result" -C "$WORK" out
+  log "results: $result ($(du -h "$result" | cut -f1))"
+  cat <<NEXT
+
+Next, on your laptop (in gpu-lens/):
+  scp -P <port> -i ~/.ssh/<key> root@<pod-ip>:$result runpod-results/
+  python3 deploy/runpod/check_results.py runpod-results/$(basename "$result")
+Then on the pod:  bash $KIT_DIR/pod_run.sh --cleanup   and TERMINATE the pod in the RunPod console.
+NEXT
 }
-trap cleanup_procs EXIT
+trap pack EXIT
 
 stop() {  # stop <pid>: TERM, wait up to 60 s, then KILL
   local pid=$1
@@ -60,17 +77,29 @@ stop() {  # stop <pid>: TERM, wait up to 60 s, then KILL
   kill -KILL "$pid" 2>/dev/null || true
 }
 
-wait_healthy() {  # wait_healthy <vllm pid> <log>
+wait_healthy() {  # wait_healthy <vllm pid> <log>; returns 1 (phase skipped) on failure
   for _ in $(seq 180); do
     curl -sf "http://127.0.0.1:$PORT/health" >/dev/null && return 0
-    kill -0 "$1" 2>/dev/null || { log "vLLM exited; tail of $2:"; tail -30 "$2"; exit 1; }
+    kill -0 "$1" 2>/dev/null || { log "vLLM exited; tail of $2:"; tail -30 "$2"; return 1; }
     sleep 5
   done
-  log "vLLM not healthy after 15 min"; exit 1
+  log "vLLM not healthy after 15 min"; return 1
 }
 
-process_tree() {  # args only; env (and so HF_TOKEN) is never printed
-  ps -eo pid,ppid,etimes,args | awk 'NR==1 || /[v]llm|[V]LLM|[g]pulens/' | cut -c1-300
+wait_gpu_free() {  # vLLM's EngineCore can outlive its parent for a few seconds
+  for _ in $(seq 120); do
+    [[ -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]] && return 0
+    sleep 1
+  done
+  log "warning: GPU still has compute processes:"
+  nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv | tee -a "$OUT/run.log"
+  pkill -TERM -f 'VLLM::|vllm' 2>/dev/null || true
+  sleep 10
+}
+
+process_tree() {  # args only; env (and so HF_TOKEN) is never printed. Never fatal.
+  { ps -eo pid,ppid,etimes,args 2>/dev/null || ps -eo pid,ppid,args; } \
+    | awk 'NR==1 || /[v]llm|[V]LLM|[g]pulens/' | cut -c1-300 || true
 }
 
 # ---------------------------------------------------------------- preflight
@@ -89,10 +118,10 @@ fi
 {
   echo "date_utc: $(date -u +%FT%TZ)"
   echo "model: $MODEL"
-  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | sed 's/^/gpu: /'
+  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | sed 's/^/gpu: /' || true
   echo "python: $(python3 -V 2>&1)"
-  python3 -c "import vllm, torch; print('vllm:', vllm.__version__); print('torch:', torch.__version__, 'cuda', torch.version.cuda)"
-  sed 's/^/kit: /' "$KIT_DIR/VERSION"
+  python3 -c "import vllm, torch; print('vllm:', vllm.__version__); print('torch:', torch.__version__, 'cuda', torch.version.cuda)" || true
+  sed 's/^/kit: /' "$KIT_DIR/VERSION" || true
   echo "settings: LOAD_SECONDS=$LOAD_SECONDS CONCURRENCY=$CONCURRENCY BENCH_SECONDS=$BENCH_SECONDS VLLM_EXTRA_ARGS=$VLLM_EXTRA_ARGS"
 } > "$OUT/versions.txt" 2>&1
 cat "$OUT/versions.txt"
@@ -104,11 +133,11 @@ start_node_agent() {  # start_node_agent <dir>
 }
 
 load_and_scrape() {  # load_and_scrape <dir> <seconds>
-  curl -s "http://127.0.0.1:$PORT/metrics" > "$1/metrics-idle.txt"
+  curl -s "http://127.0.0.1:$PORT/metrics" > "$1/metrics-idle.txt" || log "warning: /metrics (idle) failed"
   log "load: ${2}s at concurrency $CONCURRENCY"
   python3 "$KIT_DIR/loadgen.py" --url "http://127.0.0.1:$PORT" --model "$MODEL" \
-    --seconds "$2" --concurrency "$CONCURRENCY" > "$1/loadgen.json"
-  curl -s "http://127.0.0.1:$PORT/metrics" > "$1/metrics-load.txt"
+    --seconds "$2" --concurrency "$CONCURRENCY" > "$1/loadgen.json" || log "warning: loadgen failed"
+  curl -s "http://127.0.0.1:$PORT/metrics" > "$1/metrics-load.txt" || log "warning: /metrics (load) failed"
 }
 
 # ---------------------------------------------------------------- phase A
@@ -118,15 +147,19 @@ if [[ "$PHASES" == *A* ]]; then
   # shellcheck disable=SC2086
   vllm serve "$MODEL" --port "$PORT" $VLLM_EXTRA_ARGS > "$D/vllm.log" 2>&1 &
   VLLM_PID=$!; PIDS+=("$VLLM_PID")
-  wait_healthy "$VLLM_PID" "$D/vllm.log"
-  start_node_agent "$D"
-  sleep 60                                   # idle: engine rows before any request
-  process_tree > "$D/process-tree.txt"
-  gpulens probe > "$D/probe.txt" 2>&1 || true
-  load_and_scrape "$D" "$LOAD_SECONDS"
-  sleep 60                                   # idle again: occupancy should fall
-  stop "$NODE_PID"; stop "$VLLM_PID"
-  log "phase A done"
+  if wait_healthy "$VLLM_PID" "$D/vllm.log"; then
+    start_node_agent "$D"
+    sleep "$IDLE_SECONDS"                    # idle: engine rows before any request
+    process_tree > "$D/process-tree.txt"
+    gpulens probe > "$D/probe.txt" 2>&1 || true
+    load_and_scrape "$D" "$LOAD_SECONDS"
+    sleep "$IDLE_SECONDS"                    # idle again: occupancy should fall
+    stop "$NODE_PID"
+    log "phase A done"
+  else
+    log "phase A skipped: vLLM did not start (see A/vllm.log)"
+  fi
+  stop "$VLLM_PID"; wait_gpu_free
 fi
 
 # ---------------------------------------------------------------- phase B
@@ -138,38 +171,35 @@ if [[ "$PHASES" == *B* ]]; then
     GPULENS_INTERVAL=30 python3 -m gpulens.run -m vllm.entrypoints.openai.api_server \
     --model "$MODEL" --port "$PORT" $VLLM_EXTRA_ARGS > "$D/vllm.log" 2>&1 &
   VLLM_PID=$!; PIDS+=("$VLLM_PID")
-  wait_healthy "$VLLM_PID" "$D/vllm.log"
-  ls -l "$GPULENS_RUNTIME_DIR" > "$D/markers.txt"
-  start_node_agent "$D"
-  sleep 30
-  process_tree > "$D/process-tree.txt"
-  load_and_scrape "$D" 120
-  sleep 60
-  stop "$NODE_PID"; stop "$VLLM_PID"
-  log "phase B done"
+  if wait_healthy "$VLLM_PID" "$D/vllm.log"; then
+    ls -l "$GPULENS_RUNTIME_DIR" > "$D/markers.txt" || true
+    start_node_agent "$D"
+    sleep $((IDLE_SECONDS / 2))
+    process_tree > "$D/process-tree.txt"
+    load_and_scrape "$D" $((LOAD_SECONDS < 120 ? LOAD_SECONDS : 120))
+    sleep "$IDLE_SECONDS"
+    stop "$NODE_PID"
+    log "phase B done"
+  else
+    log "phase B skipped: vLLM did not start under gpulens.run (see B/vllm.log)"
+  fi
+  stop "$VLLM_PID"; wait_gpu_free
 fi
 
 # ---------------------------------------------------------------- phase C
 if [[ "$PHASES" == *C* ]]; then
   D=$OUT/C; mkdir -p "$D"
   log "phase C: snapshot overhead, baseline then attached (snapshot every 30 s)"
-  python3 "$KIT_DIR/snapshot_bench.py" --seconds "$BENCH_SECONDS" --out "$D/baseline.csv" \
-    > "$D/baseline.log" 2>&1
-  GPULENS_STORE="$D/attached" GPULENS_SNAPSHOT_INTERVAL=30 GPULENS_INTERVAL=30 \
-    python3 "$KIT_DIR/snapshot_bench.py" --attach --seconds "$BENCH_SECONDS" \
-    --out "$D/attached.csv" > "$D/attached.log" 2>&1
-  log "phase C done"
+  if python3 "$KIT_DIR/snapshot_bench.py" --seconds "$BENCH_SECONDS" \
+      --out "$D/baseline.csv" > "$D/baseline.log" 2>&1 \
+    && GPULENS_STORE="$D/attached" GPULENS_SNAPSHOT_INTERVAL=30 GPULENS_INTERVAL=30 \
+      python3 "$KIT_DIR/snapshot_bench.py" --attach --seconds "$BENCH_SECONDS" \
+      --out "$D/attached.csv" > "$D/attached.log" 2>&1; then
+    log "phase C done"
+  else
+    log "phase C failed (see C/*.log)"
+  fi
 fi
 
-# ---------------------------------------------------------------- pack
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-RESULT=/root/gpulens-results-$STAMP.tar.gz
-tar -czf "$RESULT" -C "$WORK" out
-log "results: $RESULT ($(du -h "$RESULT" | cut -f1))"
-cat <<EOF
-
-Next, on your laptop:
-  scp -P <port> -i ~/.ssh/<key> root@<pod-ip>:$RESULT gpu-lens/runpod-results/
-  python3 gpu-lens/deploy/runpod/check_results.py gpu-lens/runpod-results/$(basename "$RESULT")
-Then on the pod:  bash $KIT_DIR/pod_run.sh --cleanup   and TERMINATE the pod in the RunPod console.
-EOF
+# ---------------------------------------------------------------- pack (also runs on any exit)
+pack
