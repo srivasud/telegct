@@ -22,6 +22,7 @@ Example inventory (see examples/inventory.toml)::
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 from functools import lru_cache
@@ -29,15 +30,27 @@ from typing import Any
 
 try:
     import tomllib  # py311+
-except ImportError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore
+except ImportError:  # Python 3.10: optional, only needed for an inventory file (D-011)
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ImportError:
+        tomllib = None  # type: ignore[assignment]
 
 from gpulens.model import DeviceInfo, Location
+
+log = logging.getLogger("gpulens")
 
 
 @lru_cache(maxsize=4)
 def load_inventory(path: str | None) -> dict[str, Any]:
     if not path or not os.path.exists(path):
+        return {}
+    if tomllib is None:
+        log.warning(
+            "gpulens: ignoring inventory %s: reading TOML on Python 3.10 needs the "
+            "'tomli' package; using env/platform placement instead",
+            path,
+        )
         return {}
     with open(path, "rb") as f:
         return tomllib.load(f)

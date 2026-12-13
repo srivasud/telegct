@@ -24,6 +24,7 @@ src/gpulens/
   cli.py              `gpulens` command
 designs/              roadmap.md, design.md, decision.md
 deploy/               Dockerfile, docker-compose.yml (target: ClickHouse + Iceberg stack + collector + API)
+deploy/runpod/        RunPod hardware-validation kit (P1-OPS-09): no repo on the pod; see its README
 examples/             inventory.toml, leaky_train.py, attach examples
 tests/                pytest, runs without GPUs (GPULENS_BACKEND=fake)
 ```

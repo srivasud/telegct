@@ -5,3 +5,6 @@ __pycache__/
 gpulens-data/
 dist/
 build/
+
+# RunPod result archives: pod hostnames, GPU UUIDs, machine-ids (never commit)
+runpod-results/
