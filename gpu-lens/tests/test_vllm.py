@@ -1,11 +1,13 @@
 import json
 
+import pytest
+
 from gpulens import store as st
 from gpulens.agent import Agent
 from gpulens.backends.fake import FakeBackend
 from gpulens.capture import vllm
 from gpulens.hotdb.base import SAMPLE_COLUMNS
-from gpulens.model import Location
+from gpulens.model import KVCacheStats, Location, Sample
 
 METRICS = """\
 # HELP vllm:kv_cache_usage_perc KV cache usage.
@@ -152,3 +154,72 @@ def test_vllm_rows_are_queryable_from_hot_store(hot, monkeypatch):
     assert len(results) == 1
     assert results[0]["engine_id"] == "mistral-engine"
     assert results[0]["kv_peak"] == 0.4
+
+
+# P1-AG-22: KV capacity in tokens from vllm:cache_config_info labels.
+CACHE_CONFIG = (
+    "# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig\n"
+    "# TYPE vllm:cache_config_info gauge\n"
+    'vllm:cache_config_info{block_size="16",cache_dtype="auto",'
+    'enable_prefix_caching="True",engine="0",gpu_memory_utilization="0.9",'
+    'num_cpu_blocks="None",num_gpu_blocks="13544"} 1.0\n'
+)
+
+
+def test_kv_capacity_tokens_from_cache_config_info():
+    series = vllm.parse_metrics(METRICS + CACHE_CONFIG)
+
+    assert vllm.kv_capacity_tokens(series) == 13544 * 16
+    assert vllm.summarize(series).capacity_tokens == 13544 * 16
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        METRICS,  # no cache_config_info series
+        CACHE_CONFIG.replace('num_gpu_blocks="13544"', 'num_gpu_blocks="None"'),
+        CACHE_CONFIG.replace('num_gpu_blocks="13544"', 'num_gpu_blocks="0"'),
+        CACHE_CONFIG.replace('block_size="16",', ""),
+        CACHE_CONFIG.replace('block_size="16"', 'block_size="x"'),
+        # two data-parallel engines: per-engine pools are not summed
+        CACHE_CONFIG + CACHE_CONFIG.replace('engine="0"', 'engine="1"'),
+    ],
+)
+def test_kv_capacity_tokens_unknown_when_absent_or_ambiguous(text):
+    assert vllm.kv_capacity_tokens(vllm.parse_metrics(text)) is None
+
+
+def test_engine_row_and_hot_store_carry_kv_capacity_tokens(hot, monkeypatch):
+    series = vllm.parse_metrics(METRICS + CACHE_CONFIG)
+    row = vllm.engine_row(123.0, Location(host="gpu-host"), "engine-a", series)
+    failed = vllm.engine_row(
+        124.0, Location(host="gpu-host"), "engine-a", [], status="refused"
+    )
+
+    assert row["kv_capacity_tokens"] == 13544 * 16
+    assert row["kv_pool_bytes"] is None  # bytes need bytes_per_token (P1-AG-09)
+    assert failed["kv_capacity_tokens"] is None
+
+    hot.insert_samples([row, failed])
+    (usage,) = hot.vllm_usage(122.0, 125.0)
+    assert usage["kv_capacity_tokens"] == 13544 * 16
+
+
+def test_process_sample_row_carries_kv_capacity_tokens():
+    backend = FakeBackend()
+    sample = Sample(
+        ts=1.0,
+        loc=Location(),
+        device=backend.devices()[0],
+        kind="process",
+        workload="vllm",
+        kv=KVCacheStats(usage_frac=0.5, capacity_tokens=4096),
+    )
+
+    assert sample.to_row()["kv_capacity_tokens"] == 4096
+    assert (
+        Sample(
+            ts=1.0, loc=Location(), device=backend.devices()[0], kind="device"
+        ).to_row()["kv_capacity_tokens"]
+        is None
+    )

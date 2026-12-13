@@ -289,7 +289,9 @@ class SqlHotStore(HotStore):
             """SELECT host, pid, gpu_uuid, engine_id, MAX(proc_name) AS proc_name,
                       MAX(rack) AS rack, MAX(tray) AS tray, MAX(slot) AS slot,
                       MAX(kv_usage_frac) AS kv_peak, AVG(kv_usage_frac) AS kv_avg,
-                      MAX(kv_pool_bytes) AS kv_pool_bytes, MAX(gpu_mem_util_setting) AS gmu,
+                      MAX(kv_pool_bytes) AS kv_pool_bytes,
+                      MAX(kv_capacity_tokens) AS kv_capacity_tokens,
+                      MAX(gpu_mem_util_setting) AS gmu,
                       MAX(proc_used_bytes) AS proc_used_bytes,
                       MAX(gpu_total_bytes) AS gpu_total_bytes,
                       COUNT(*) AS n

@@ -44,6 +44,7 @@ SAMPLE_COLUMNS: list[tuple[str, str]] = [
     ("alloc_retries", "INTEGER"),
     ("kv_usage_frac", "REAL"),
     ("kv_pool_bytes", "BIGINT"),
+    ("kv_capacity_tokens", "BIGINT"),  # num_gpu_blocks x block_size (P1-AG-22)
     ("kv_used_bytes", "BIGINT"),
     ("kv_running_requests", "INTEGER"),
     ("kv_waiting_requests", "INTEGER"),
