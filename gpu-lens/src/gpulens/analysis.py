@@ -101,6 +101,7 @@ def vllm_rightsizing(
             "slot": r["slot"],
             "kv_peak": round(peak, 3),
             "kv_avg": round(float(r["kv_avg"] or 0), 3),
+            "kv_capacity_tokens": r.get("kv_capacity_tokens"),
             "gpu_memory_utilization": gmu,
             "samples": r["n"],
             "recoverable_gib": None,

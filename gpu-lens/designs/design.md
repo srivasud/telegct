@@ -161,7 +161,7 @@ In Phase 2, add provider-backed physical topology discovery for AMD and NVIDIA w
 
 CLI: `--vllm/--no-vllm` (default on in node mode, off with `--device-only`), `--vllm-interval` (default 10 s), `--vllm-metrics-url` (single-engine override: scraped instead of the root's port; root fields are attached when exactly one engine is discovered). `GPULENS_VLLM_INTERVAL`, `GPULENS_VLLM_METRICS_URL`, `GPULENS_VLLM_ENGINE_ID` fill unset flags, and `GPULENS_VLLM_METRICS_OWNER=false` disables discovery; flags win. `vllm_metrics_owner=True` with `mode="node"` is rejected.
 
-**Capacity gap.** The vLLM `/metrics` implementation records occupancy fraction, request gauges, and the preemption counter (`vllm:num_preemptions_total`, with fallback to older `vllm:num_preemptions`) when each has an unambiguous series. A RunPod test on vLLM 0.34.0 confirmed these names and labels (`engine`, `model_name`); idle values were zero after one short request. `kv_pool_bytes` and `kv_used_bytes` remain null until a supported vLLM version's metrics or a validated capacity source provides pool size; `gpu_memory_utilization` is not used as a substitute.
+**Capacity gap.** The vLLM `/metrics` implementation records occupancy fraction, request gauges, and the preemption counter (`vllm:num_preemptions_total`, with fallback to older `vllm:num_preemptions`) when each has an unambiguous series. A RunPod test on vLLM 0.34.0 confirmed these names and labels (`engine`, `model_name`); idle values were zero after one short request. `kv_capacity_tokens` (P1-AG-22) records the pool size in tokens from `vllm:cache_config_info`. `kv_pool_bytes` and `kv_used_bytes` remain null until a supported vLLM version's metrics or a validated capacity source provides pool size; `gpu_memory_utilization` is not used as a substitute.
 
 ### 4.4 Agent — `src/gpulens/agent.py`
 
@@ -242,7 +242,7 @@ Framework-free Web Components with Shadow DOM: `<gpu-lens-app>`, `<gpu-lens-heat
 | `alloc_reserved_bytes, alloc_allocated_bytes, alloc_peak_bytes, alloc_retries` | allocator (in-process mode only) |
 | `kv_usage_frac, kv_pool_bytes, gpu_mem_util_setting` | vLLM |
 | `idle_bytes` *(derived at ingest)* | held but unused: `(1-kv_usage)×kv_pool` for vLLM, else `reserved−allocated` |
-| `kv_capacity_tokens` *(planned, P1-AG-22)* | `num_gpu_blocks × block_size` from `vllm:cache_config_info` labels; exact, no model config needed |
+| `kv_capacity_tokens` *(P1-AG-22)* | `num_gpu_blocks × block_size` from the `vllm:cache_config_info` labels; exact, no model config needed. Null when the series is missing, a label is absent or not a positive integer, or several series are present (one per data-parallel engine; not summed) |
 | `vllm_scrape_status` *(engine rows, D-025)* | `ok`, `refused`, `timeout`, `http_<code>`, `no_vllm_metrics`, `parse_error`, `unreachable` (other network errors), `no_endpoint` (no entrypoint/port visible, or malformed override URL) |
 | `vllm_metrics_url` *(engine rows)* | URL scraped on that attempt; null for `no_endpoint` |
 | `engine_root_pid, engine_root_start, engine_gpu_uuids, model_name` *(engine rows; root fields set by node discovery)* | engine identity and engine → GPU mapping; `engine_gpu_uuids` is a JSON array |

@@ -80,6 +80,7 @@ class KVCacheStats:
 
     usage_frac: float | None = None  # 0..1 of the KV pool in use
     pool_bytes: int | None = None  # size of the KV pool if known
+    capacity_tokens: int | None = None  # num_gpu_blocks x block_size (P1-AG-22)
     gpu_memory_utilization: float | None = None
     running_requests: int | None = None
     waiting_requests: int | None = None
@@ -125,6 +126,7 @@ class Sample:
             "alloc_retries": None,
             "kv_usage_frac": None,
             "kv_pool_bytes": None,
+            "kv_capacity_tokens": None,
             "kv_used_bytes": None,
             "kv_running_requests": None,
             "kv_waiting_requests": None,
@@ -152,6 +154,7 @@ class Sample:
             row.update(
                 kv_usage_frac=self.kv.usage_frac,
                 kv_pool_bytes=self.kv.pool_bytes,
+                kv_capacity_tokens=self.kv.capacity_tokens,
                 kv_used_bytes=None,
                 kv_running_requests=self.kv.running_requests,
                 kv_waiting_requests=self.kv.waiting_requests,

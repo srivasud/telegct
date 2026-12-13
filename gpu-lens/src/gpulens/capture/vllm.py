@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import socket
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -25,6 +24,7 @@ _RUNNING = ("vllm:num_requests_running",)
 _WAITING = ("vllm:num_requests_waiting",)
 _PREEMPTIONS = ("vllm:num_preemptions_total",)
 _PREEMPTIONS_LEGACY = ("vllm:num_preemptions",)
+_CACHE_CONFIG = "vllm:cache_config_info"
 
 
 # vllm_scrape_status values (D-025). ``http_<code>`` is formed from the response code.
@@ -117,7 +117,7 @@ class ScrapeResult:
 
 
 def _is_timeout(exc: BaseException | None) -> bool:
-    return isinstance(exc, (TimeoutError, socket.timeout))
+    return isinstance(exc, TimeoutError)  # socket.timeout is an alias since 3.10
 
 
 def scrape_status(url: str, timeout: float = 2.0) -> ScrapeResult:
@@ -211,6 +211,31 @@ def _single_value(series: list[MetricSeries], names: tuple[str, ...]) -> float |
     return matches[0] if len(matches) == 1 else None
 
 
+def _positive_int(text: str | None) -> int | None:
+    try:
+        value = int(text) if text is not None else None
+    except ValueError:  # e.g. num_gpu_blocks="None" before the KV pool is profiled
+        return None
+    return value if value is not None and value > 0 else None
+
+
+def kv_capacity_tokens(series: list[MetricSeries]) -> int | None:
+    """KV pool size in tokens from ``vllm:cache_config_info`` labels (P1-AG-22).
+
+    ``num_gpu_blocks x block_size``. ``None`` when the info series is missing,
+    its labels are absent or not positive integers, or more than one series is
+    present (e.g. one per data-parallel engine): per-engine pools are not summed.
+    """
+    info = [point for point in series if point.name == _CACHE_CONFIG]
+    if len(info) != 1:
+        return None
+    blocks = _positive_int(info[0].labels.get("num_gpu_blocks"))
+    block_size = _positive_int(info[0].labels.get("block_size"))
+    if blocks is None or block_size is None:
+        return None
+    return blocks * block_size
+
+
 def summarize(
     series: list[MetricSeries], gpu_memory_utilization: float | None = None
 ) -> KVCacheStats:
@@ -221,6 +246,7 @@ def summarize(
     return KVCacheStats(
         usage_frac=min(max(usage, 0.0), 1.0) if usage is not None else None,
         pool_bytes=None,
+        capacity_tokens=kv_capacity_tokens(series),
         gpu_memory_utilization=gpu_memory_utilization,
         running_requests=_as_int(_single_value(series, _RUNNING)),
         waiting_requests=_as_int(_single_value(series, _WAITING)),
@@ -316,6 +342,7 @@ def engine_row(
         "kv_metrics_scope": "engine",
         "kv_usage_frac": stats.usage_frac,
         "kv_pool_bytes": stats.pool_bytes,
+        "kv_capacity_tokens": stats.capacity_tokens,
         "kv_used_bytes": None,
         "kv_running_requests": stats.running_requests,
         "kv_waiting_requests": stats.waiting_requests,
