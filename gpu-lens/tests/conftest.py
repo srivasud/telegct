@@ -30,3 +30,11 @@ def fleet(hot, tmp_store):
         hot, tmp_store, start, hours=3, step_s=60, racks=2, trays=6, gpus_per_tray=4
     )
     return hot, tmp_store
+
+
+@pytest.fixture(autouse=True)
+def _isolated_hf_cache(tmp_path, monkeypatch):
+    """KV-bytes lookup (P1-AG-09) reads the Hugging Face cache; never the real one."""
+    for var in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "GPULENS_MODEL_DIRS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf-home"))

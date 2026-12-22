@@ -45,7 +45,9 @@ SAMPLE_COLUMNS: list[tuple[str, str]] = [
     ("kv_usage_frac", "REAL"),
     ("kv_pool_bytes", "BIGINT"),
     ("kv_capacity_tokens", "BIGINT"),  # num_gpu_blocks x block_size (P1-AG-22)
-    ("kv_used_bytes", "BIGINT"),
+    ("kv_used_bytes", "BIGINT"),  # usage_frac x pool bytes (P1-AG-09)
+    ("kv_bytes_per_token", "BIGINT"),  # engine-wide, from config.json (D-031)
+    ("kv_bytes_source", "TEXT"),  # "config", or why KV bytes are unknown
     ("kv_running_requests", "INTEGER"),
     ("kv_waiting_requests", "INTEGER"),
     ("kv_num_preemptions", "BIGINT"),

@@ -81,6 +81,9 @@ class KVCacheStats:
     usage_frac: float | None = None  # 0..1 of the KV pool in use
     pool_bytes: int | None = None  # size of the KV pool if known
     capacity_tokens: int | None = None  # num_gpu_blocks x block_size (P1-AG-22)
+    used_bytes: int | None = None  # usage_frac x pool_bytes (P1-AG-09)
+    bytes_per_token: int | None = None  # engine-wide, from config.json (D-031)
+    bytes_source: str | None = None  # "config", or why bytes are unknown
     gpu_memory_utilization: float | None = None
     running_requests: int | None = None
     waiting_requests: int | None = None
@@ -128,6 +131,8 @@ class Sample:
             "kv_pool_bytes": None,
             "kv_capacity_tokens": None,
             "kv_used_bytes": None,
+            "kv_bytes_per_token": None,
+            "kv_bytes_source": None,
             "kv_running_requests": None,
             "kv_waiting_requests": None,
             "kv_num_preemptions": None,
@@ -155,7 +160,9 @@ class Sample:
                 kv_usage_frac=self.kv.usage_frac,
                 kv_pool_bytes=self.kv.pool_bytes,
                 kv_capacity_tokens=self.kv.capacity_tokens,
-                kv_used_bytes=None,
+                kv_used_bytes=self.kv.used_bytes,
+                kv_bytes_per_token=self.kv.bytes_per_token,
+                kv_bytes_source=self.kv.bytes_source,
                 kv_running_requests=self.kv.running_requests,
                 kv_waiting_requests=self.kv.waiting_requests,
                 kv_num_preemptions=self.kv.num_preemptions,

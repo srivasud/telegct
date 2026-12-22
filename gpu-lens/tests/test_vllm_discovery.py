@@ -616,3 +616,43 @@ def test_endpoint_url_from_flags():
         vllm.endpoint_url({"host": "fd00::1", "port": "8001"})
         == "http://[fd00::1]:8001/metrics"
     )
+
+
+def test_node_engine_row_carries_kv_bytes_from_hub_cache(proc, server, tmp_path):
+    """P1-AG-09: root `vllm serve <repo> -tp 2`, config.json in the local HF cache."""
+    snap = (
+        tmp_path
+        / "hf-home/hub/models--mistralai--Mistral-7B-Instruct-v0.3/snapshots/abc"
+    )
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 32,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "torch_dtype": "bfloat16",
+            }
+        )
+    )
+    server.body = METRICS + (
+        'vllm:cache_config_info{block_size="16",cache_dtype="auto",engine="0",'
+        'num_gpu_blocks="1000"} 1.0\n'
+    )
+    proc.add_engine(server.port, workers=(TP0_PID, TP1_PID))
+    agent = _node_agent(
+        tmp_path,
+        [
+            ProcessMem(TP0_PID, 0, 40 * GB, "VLLM::Worker_TP0"),
+            ProcessMem(TP1_PID, 1, 40 * GB, "VLLM::Worker_TP1"),
+        ],
+    )
+
+    (row,) = agent.sample_engines_once()
+
+    per_token = 2 * 32 * 128 * 2 * 8  # TP=2 still stores 8 KV heads in total
+    assert row["kv_bytes_source"] == "config"
+    assert row["kv_bytes_per_token"] == per_token
+    assert row["kv_pool_bytes"] == 16_000 * per_token
+    assert row["kv_used_bytes"] == int(0.4 * 16_000 * per_token)

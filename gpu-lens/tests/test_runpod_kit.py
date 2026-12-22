@@ -48,7 +48,17 @@ def _put_snapshots(root: Path, docs: list[dict]) -> None:
         path.write_bytes(gzip.compress(json.dumps(doc).encode()))
 
 
-def _engine_rows(n: int) -> list[dict]:
+MISTRAL = {
+    "num_hidden_layers": 32,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "torch_dtype": "bfloat16",
+}
+POOL_GIB = 13544 * 16 * 131072 / 2**30  # 26.45 GiB
+
+
+def _engine_rows(n: int, model_dir: Path) -> list[dict]:
     root = vllm.EngineRoot(root_pid=42, root_start=7, is_entrypoint=True)
     root.gpu_uuids = ["GPU-x"]
     return [
@@ -64,13 +74,17 @@ def _engine_rows(n: int) -> list[dict]:
             metrics_url="http://127.0.0.1:8000/metrics",
             root=root,
             model="mistral",
+            flags={"model": str(model_dir)},
         )
         for i in range(n)
     ]
 
 
-def _results(tmp_path: Path, *, node_skips: bool = True) -> Path:
+def _results(tmp_path: Path, *, node_skips: bool = True, log_gib: float = 26.5) -> Path:
     out = tmp_path / "out"
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps(MISTRAL))
     dev = {
         "kind": "device",
         "ts": T0,
@@ -87,11 +101,15 @@ def _results(tmp_path: Path, *, node_skips: bool = True) -> Path:
         "proc_name": "VLLM::EngineCor",
     }
     a = out / "A"
-    _put_rows(a / "node", [dev, {**dev, "ts": T0 + 30}, proc, *_engine_rows(6)])
+    _put_rows(a / "node", [dev, {**dev, "ts": T0 + 30}, proc, *_engine_rows(6, model)])
     (a / "metrics-load.txt").write_text(CFG)
+    (a / "vllm.log").write_text(
+        f"INFO gpu_worker.py: Available KV cache memory: {log_gib:.2f} GiB\n"
+        "INFO kv_cache_utils.py: GPU KV cache size: 216,704 tokens\n"
+    )
     b = out / "B"
-    _put_rows(b / "node", [dev, proc] + ([] if node_skips else _engine_rows(1)))
-    _put_rows(b / "attached", _engine_rows(2))
+    _put_rows(b / "node", [dev, proc] + ([] if node_skips else _engine_rows(1, model)))
+    _put_rows(b / "attached", _engine_rows(2, model))
     (b / "markers.txt").write_text("123.vllm-owner\n")
     _put_snapshots(b / "attached", [{"vllm_metrics": [{"name": "vllm:x"}]}, {}])
     c = out / "C"
@@ -113,6 +131,8 @@ def test_checker_passes_on_expected_results(checker, tmp_path, monkeypatch, caps
     assert exit_.value.code == 0, report
     assert "| PASS | A: kv_capacity_tokens (P1-AG-22) |" in report
     assert "-> 216704" in report  # 13544 blocks x 16 tokens
+    assert "| PASS | A: kv_pool_bytes derived (P1-AG-09) |" in report
+    assert "| PASS | A: pool bytes vs vLLM log (D-031 validation) |" in report
     assert "| PASS | B: node agent skips attached engine |" in report
     assert "1 with vllm_metrics" in report
     assert "| PASS | C: periodic snapshots (P1-AG-19) |" in report
@@ -184,3 +204,29 @@ def test_loadgen_reports_requests_against_fake_openai_server():
     assert summary["requests"] > 0
     assert summary["errors"] == 0
     assert summary["completion_tokens"] == 5 * summary["requests"]
+
+
+def test_checker_fails_when_derived_pool_disagrees_with_vllm_log(
+    checker, tmp_path, monkeypatch, capsys
+):
+    out = _results(tmp_path, log_gib=POOL_GIB * 1.2)  # derived is 17% low
+    monkeypatch.setattr(sys, "argv", ["check_results.py", str(out)])
+
+    with pytest.raises(SystemExit) as exit_:
+        checker.main()
+
+    report = capsys.readouterr().out
+    assert exit_.value.code == 1
+    assert "| FAIL | A: pool bytes vs vLLM log (D-031 validation) |" in report
+    assert "(-16.7%)" in report
+
+
+def test_vllm_log_kv_parsing(checker, tmp_path):
+    log = tmp_path / "vllm.log"
+    log.write_text(
+        "Available KV cache memory: 1.00 GiB\n"
+        "Available KV cache memory: 26.47 GiB\n"  # last one wins (after profiling)
+        "GPU KV cache size: 216,704 tokens\n"
+    )
+    assert checker.vllm_log_kv(log) == (26.47, 216704)
+    assert checker.vllm_log_kv(tmp_path / "missing.log") == (None, None)

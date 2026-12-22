@@ -126,9 +126,12 @@ class Agent:
             )
         self._vllm_last_status: dict[str, str] = {}
         self._vllm_gpu_memory_utilization = None
+        self._vllm_flags: dict[str, str] | None = None
         if vllm_metrics_owner and mode == "process":
-            setting = procinfo.vllm_flags(self.pid).get("gpu-memory-utilization")
-            self._vllm_gpu_memory_utilization = float(setting) if setting else None
+            self._vllm_flags = procinfo.vllm_flags(self.pid)
+            self._vllm_gpu_memory_utilization = vllm.gpu_memory_utilization(
+                self._vllm_flags
+            )
         self.keep_raw = keep_raw_allocator_snapshot
         self.pressure_threshold = pressure_threshold
         self.growth_threshold = growth_threshold
@@ -206,7 +209,8 @@ class Agent:
             self._vllm_gpu_memory_utilization,
             status=result.status,
             metrics_url=self.vllm_metrics_url,
-            model=vllm.model_name(result.series, {}),
+            model=vllm.model_name(result.series, self._vllm_flags or {}),
+            flags=self._vllm_flags,
         )
         with self._lock:
             self._rows.append(row)
@@ -278,6 +282,7 @@ class Agent:
                     metrics_url=url,
                     root=root,
                     model=vllm.model_name(result.series, flags),
+                    flags=flags if root is not None else None,
                 )
             )
         with self._lock:
