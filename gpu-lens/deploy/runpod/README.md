@@ -2,10 +2,13 @@
 
 Validates the agent on one rented NVIDIA GPU with Mistral-7B under vLLM, and closes the
 hardware checks for P1-AG-19 (snapshots), P1-AG-20 (engine discovery), P1-AG-21 (scrape
-status) and P1-AG-22 (KV capacity in tokens).
+status), P1-AG-22 (KV capacity in tokens) and P1-AG-09 (KV bytes). It also runs
+**soak scenarios** (continuous inference, ~10 min each) with memory diagnostics, and an
+**injected leak** to prove the tool points at the leaking line.
 
 **No repo on the pod.** The kit holds only the agent-side `gpulens` source (no collector,
-API/UI, hot DB, simulator, tests or designs) and four scripts. Nothing is cloned, and no
+API/UI, hot DB, simulator, tests or designs), the scripts, `leaky_train.py` and the
+scenario files. Nothing is cloned, and no
 GitHub credential goes to the pod. Results are analysed on your laptop.
 
 ## Before you start
@@ -51,10 +54,45 @@ bash runpod-kit/pod_run.sh --cleanup
 | A | `vllm serve` + node agent alone (`--interval 30 --vllm-interval 10`); 60 s idle, 5 min load, 60 s idle | `engine` rows with `vllm_scrape_status=ok`, one engine id, root pid, model, `kv_capacity_tokens = num_gpu_blocks × block_size` from `/metrics`, `kv_pool_bytes` within 5% of vLLM's "Available KV cache memory" log line (D-031), `kv_used_bytes` and occupancy rising under load |
 | B | vLLM started through `python -m gpulens.run` as the metrics owner (snapshot every 60 s) + node agent | `<pid>.vllm-owner` marker; node agent writes **no** engine rows; attached owner writes `ok` engine rows; owner snapshots carry `vllm_metrics` |
 | C | steady torch matmul loop, 3 min baseline then 3 min attached (snapshot every 30 s) | snapshot count, size, step-time p50/p99 vs baseline and near snapshots |
+| S | per scenario in `SCENARIOS`: fresh `vllm serve` + node agent + diagnostics sampler; 60 s idle, the scenario (600 s), 120 s drain | per-process GPU memory and host RSS flat (≤ 64 / 256 MiB growth), KV back to ~0 after the drain, preemptions, latency drift, request errors by cause |
+| D | `leaky_train.py` under `gpulens.run` for 12 min (16 MiB leaked per step, snapshot every 60 s) | allocator trend meets the leak finding (≥ 0.5 GiB/h, R² ≥ 0.8, ≥ 10 min); first→last snapshot diff names `cache_activations` |
+
+### Soak scenarios
+
+Built-in (`loadgen.py`): `steady` (8 concurrent, short tickets), `burst` (16 concurrent,
+60 s on / 60 s idle), `long_context` (60-160 ticket lines, 256-512 output tokens),
+`shared_prefix` (same 1,500-word preamble: prefix caching), `aborts` (30% of requests
+abandoned by the client after 0.5 s: blocks freed on abort?).
+
+A new scenario is a JSON file, no code: copy `scenarios/example.json`, change the keys
+(`seconds`, `concurrency`, `ticket_lines`, `max_tokens`, `shared_prefix_words`, `burst`,
+`abort_frac`, `abort_after_s`), put it in `deploy/runpod/scenarios/` before `pack.sh`,
+and name it in `SCENARIOS`. Unknown keys are rejected so a typo cannot be ignored.
+
+```bash
+# scenarios only, each on a fresh vLLM (~13 min per scenario)
+PHASES=S SCENARIOS="steady burst aborts scenarios/my-case.json" bash runpod-kit/pod_run.sh
+# the injected leak only
+PHASES=D bash runpod-kit/pod_run.sh
+```
+
+### Diagnostics captured (S and D, every `DIAG_INTERVAL` s)
+
+| File | What | Use |
+|---|---|---|
+| `gpu-procs.csv` | `nvidia-smi` memory per GPU process | GPU leak outside vLLM's KV pool (CUDA graphs, per-request tensors, NCCL) |
+| `gpu-device.csv` | device memory used/total, utilisation | memory not owned by any process (driver/context) |
+| `host-rss.csv` | RSS of vLLM / gpulens processes | host-memory leaks (API server, tokenizer, request state) |
+| `metrics-timeline.txt` | every `vllm:*` series (no histogram buckets) | KV usage, running/waiting, preemptions, prefix-cache hits over time |
+| `requests.csv` | one row per request: start, latency, outcome, tokens, error cause | line memory steps up against specific requests |
+| `node/` | engine rows: KV usage, `kv_used_bytes`, `kv_pool_bytes`, status | KV retention after the drain |
+| `metrics-{before,after-load,after-idle}.txt`, `vllm.log`, `process-tree.txt` | full snapshots of state | vLLM's own view and process layout |
 
 Knobs (env): `MODEL`, `VLLM_VERSION` (default 0.34.0, only if the image lacks vLLM),
 `VLLM_EXTRA_ARGS`, `LOAD_SECONDS` (300), `CONCURRENCY` (8), `BENCH_SECONDS` (180),
-`PHASES` (`ABC`), `GPULENS_WORK` (`/root/gpulens-run`; `/workspace` is refused).
+`PHASES` (`ABCSD`), `SCENARIOS` (`steady`), `SOAK_SECONDS` (override every scenario),
+`DIAG_INTERVAL` (10), `LEAK_MINUTES` (12), `IDLE_SECONDS` (60),
+`GPULENS_WORK` (`/root/gpulens-run`; `/workspace` is refused).
 
 ## Data handling
 

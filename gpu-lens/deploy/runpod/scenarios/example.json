@@ -1,0 +1,12 @@
+{
+  "name": "example",
+  "description": "Template for a new soak scenario: copy, rename, and adjust. Unknown keys are rejected.",
+  "seconds": 600,
+  "concurrency": 12,
+  "ticket_lines": [5, 40],
+  "max_tokens": [64, 256, 512],
+  "shared_prefix_words": 400,
+  "burst": {"on_s": 90, "off_s": 30},
+  "abort_frac": 0.1,
+  "abort_after_s": 0.5
+}

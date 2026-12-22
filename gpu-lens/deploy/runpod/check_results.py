@@ -261,6 +261,226 @@ def phase_c(d: Path) -> None:
         )
 
 
+# ---------------------------------------------------------------- soak (S) and leak (D)
+# Thresholds are first guesses for diagnosis runs; every check prints its numbers.
+GPU_GROWTH_MIB = 64  # per-process GPU memory growth during a soak
+HOST_GROWTH_MIB = 256  # per-process host RSS growth during a soak
+KV_IDLE_FRAC = 0.02  # KV still "in use" after the drain window
+
+
+def linfit(points: list[tuple[float, float]]) -> tuple[float, float]:
+    """Least-squares slope (per second) and R^2."""
+    n = len(points)
+    if n < 3:
+        return 0.0, 0.0
+    mx = sum(x for x, _ in points) / n
+    my = sum(y for _, y in points) / n
+    sxx = sum((x - mx) ** 2 for x, _ in points)
+    sxy = sum((x - mx) * (y - my) for x, y in points)
+    syy = sum((y - my) ** 2 for _, y in points)
+    if not sxx:
+        return 0.0, 0.0
+    slope = sxy / sxx
+    return slope, (sxy * sxy / (sxx * syy)) if syy else 1.0
+
+
+def csv_rows(path: Path) -> list[dict[str, str]]:
+    if not path.exists():
+        return []
+    lines = [ln for ln in path.read_text().splitlines() if ln.strip()]
+    if not lines:
+        return []
+    header = [h.strip() for h in lines[0].split(",")]
+    return [
+        dict(
+            zip(
+                header,
+                (c.strip() for c in ln.split(",", len(header) - 1)),
+                strict=False,
+            )
+        )
+        for ln in lines[1:]
+    ]
+
+
+def growth(
+    series: dict[str, list[tuple[float, float]]], label: str, limit: float, unit: str
+):
+    """One check per process: start -> end delta and slope over the run."""
+    for key, pts in sorted(series.items()):
+        if len(pts) < 3:
+            continue
+        pts.sort()
+        slope, r2 = linfit(pts)
+        delta = pts[-1][1] - pts[0][1]
+        check(
+            f"{label} {key}",
+            delta <= limit,
+            f"{pts[0][1]:.0f} -> {pts[-1][1]:.0f} {unit} ({delta:+.0f}), "
+            f"slope {slope * 3600:+.1f} {unit}/h, R2 {r2:.2f}, {len(pts)} samples",
+        )
+
+
+def phase_s(d: Path) -> None:
+    name = f"S[{d.name}]"
+    lg = d / "loadgen.json"
+    summary = (
+        json.loads(lg.read_text()) if lg.exists() and lg.read_text().strip() else {}
+    )
+    check(
+        f"{name}: load",
+        bool(summary) and summary.get("requests", 0) > 0,
+        json.dumps(
+            {
+                k: summary.get(k)
+                for k in (
+                    "requests",
+                    "errors",
+                    "aborted",
+                    "completion_tokens",
+                    "latency_p50_s",
+                    "latency_p95_s",
+                )
+            }
+        )
+        if summary
+        else "no loadgen summary",
+    )
+    load_end = summary.get("end")
+
+    gpu: dict[str, list[tuple[float, float]]] = {}
+    for r in csv_rows(d / "gpu-procs.csv"):
+        try:
+            gpu.setdefault(f"pid {r['pid']} {r['process_name']}", []).append(
+                (float(r["ts"]), float(r["used_mib"]))
+            )
+        except (KeyError, ValueError):
+            continue
+    growth(gpu, f"{name}: GPU memory", GPU_GROWTH_MIB, "MiB")
+
+    host: dict[str, list[tuple[float, float]]] = {}
+    for r in csv_rows(d / "host-rss.csv"):
+        try:
+            host.setdefault(f"pid {r['pid']} {r['args'][:40]}", []).append(
+                (float(r["ts"]), float(r["rss_kib"]) / 1024)
+            )
+        except (KeyError, ValueError):
+            continue
+    growth(host, f"{name}: host RSS", HOST_GROWTH_MIB, "MiB")
+
+    eng = sorted(
+        (
+            x
+            for x in rows(d / "node")
+            if x["kind"] == "engine" and x["vllm_scrape_status"] == "ok"
+        ),
+        key=lambda x: x["ts"],
+    )
+    if eng:
+        peak = max(eng, key=lambda x: x["kv_usage_frac"] or 0)
+        last = eng[-1]
+
+        def gib(row: dict) -> str:
+            b = row.get("kv_used_bytes")
+            return f" ({b / 2**30:.2f} GiB)" if b else ""
+
+        check(
+            f"{name}: KV released after drain",
+            (last["kv_usage_frac"] or 0) <= KV_IDLE_FRAC
+            and not (last["kv_running_requests"] or last["kv_waiting_requests"]),
+            f"peak {(peak['kv_usage_frac'] or 0):.3f}{gib(peak)}, "
+            f"end {(last['kv_usage_frac'] or 0):.3f}{gib(last)}, "
+            f"running {last['kv_running_requests']}, "
+            f"waiting {last['kv_waiting_requests']}",
+        )
+        check(
+            f"{name}: preemptions",
+            None,
+            f"{(last['kv_num_preemptions'] or 0) - (eng[0]['kv_num_preemptions'] or 0)} "
+            f"during the run; bytes source {last.get('kv_bytes_source')}",
+        )
+    else:
+        check(f"{name}: engine rows", False, "no ok engine rows from the node agent")
+
+    reqs = csv_rows(d / "requests.csv")
+    errors = Counter(
+        r.get("detail") or "unknown" for r in reqs if r.get("outcome") == "error"
+    )
+    if errors:
+        check(
+            f"{name}: request errors by cause",
+            None,
+            json.dumps(dict(errors.most_common(8))),
+        )
+    ok = [
+        (float(r["start"]), float(r["latency_s"]))
+        for r in reqs
+        if r.get("outcome") == "ok"
+    ]
+    if len(ok) >= 20:
+        ok.sort()
+        t0, t1 = ok[0][0], ok[-1][0]
+        span = max(t1 - t0, 1.0)
+        first = sorted(lat for t, lat in ok if t < t0 + span / 5)
+        last_ = sorted(lat for t, lat in ok if t >= t1 - span / 5)
+        if first and last_:
+            check(
+                f"{name}: latency drift (first vs last fifth)",
+                None,
+                f"p50 {first[len(first) // 2]:.2f} -> {last_[len(last_) // 2]:.2f} s, "
+                f"requests {len(first)} -> {len(last_)}",
+            )
+    if load_end and (d / "metrics-timeline.txt").exists():
+        n = sum(1 for _ in (d / "metrics-timeline.txt").open())
+        check(
+            f"{name}: diagnostics captured", None, f"{n} /metrics lines in the timeline"
+        )
+
+
+def phase_d(d: Path) -> None:
+    att = rows(d / "attached")
+    alloc: dict[str, list[tuple[float, float]]] = {}
+    for x in att:
+        if x["kind"] == "process" and x.get("alloc_allocated_bytes") is not None:
+            alloc.setdefault(str(x["pid"]), []).append(
+                (x["ts"], x["alloc_allocated_bytes"] / 2**30)
+            )
+    best = max(alloc.values(), key=len, default=[])
+    slope, r2 = linfit(sorted(best))
+    span = (max(t for t, _ in best) - min(t for t, _ in best)) if best else 0
+    check(
+        "D: leak detectable (allocator trend)",
+        slope * 3600 >= 0.5 and r2 >= 0.8 and span >= 600,
+        f"{slope * 3600:+.2f} GiB/h, R2 {r2:.2f}, over {span / 60:.1f} min "
+        f"({len(best)} samples); finding needs >= 0.5 GiB/h, R2 >= 0.8, >= 10 min",
+    )
+    snaps = snapshots(d / "attached")
+    if len(snaps) < 2:
+        check(
+            "D: snapshot diff names the leaking line",
+            False,
+            f"{len(snaps)} snapshot(s)",
+        )
+        return
+
+    def sites(p: Path) -> dict[str, int]:
+        doc = json.loads(gzip.decompress(p.read_bytes()))
+        return {" | ".join(s["stack"]): s["bytes"] for s in doc.get("top_sites", [])}
+
+    first, last = sites(snaps[0]), sites(snaps[-1])
+    grown = sorted(
+        ((last.get(k, 0) - first.get(k, 0), k) for k in set(first) | set(last)),
+        reverse=True,
+    )
+    top_delta, top_stack = grown[0] if grown else (0, "")
+    check(
+        "D: snapshot diff names the leaking line",
+        "cache_activations" in top_stack,
+        f"top growth {top_delta / 2**30:+.2f} GiB at {top_stack[:160] or 'no sites'} "
+        f"({len(snaps)} snapshots)",
+    )
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -275,11 +495,20 @@ def main() -> None:
     versions = (
         (out / "versions.txt").read_text() if (out / "versions.txt").exists() else ""
     )
-    for name, fn in (("A", phase_a), ("B", phase_b), ("C", phase_c)):
+    for name, fn in (("A", phase_a), ("B", phase_b), ("C", phase_c), ("D", phase_d)):
         if (out / name).exists():
             fn(out / name)
         else:
             check(f"{name}: phase", None, "not run")
+    soaks = (
+        sorted(p for p in (out / "S").glob("*") if p.is_dir())
+        if (out / "S").exists()
+        else []
+    )
+    for scenario in soaks:
+        phase_s(scenario)
+    if not soaks:
+        check("S: phase", None, "not run")
 
     print(
         f"## RunPod validation (P1-OPS-09), {src.name}\n\n```\n{versions.strip()}\n```\n"
