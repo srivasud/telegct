@@ -1,11 +1,13 @@
 """RunPod validation kit (P1-OPS-09): result checker and load generator, without a GPU."""
 
+import argparse
 import gzip
 import importlib.util
 import json
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -230,3 +232,209 @@ def test_vllm_log_kv_parsing(checker, tmp_path):
     )
     assert checker.vllm_log_kv(log) == (26.47, 216704)
     assert checker.vllm_log_kv(tmp_path / "missing.log") == (None, None)
+
+
+# ---------------------------------------------------------------- soak scenarios (loadgen)
+@pytest.fixture
+def loadgen():
+    spec = importlib.util.spec_from_file_location("loadgen", KIT / "loadgen.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_builtin_and_file_scenarios(loadgen, tmp_path):
+    assert loadgen.load_scenario("steady")["seconds"] == 600
+    assert loadgen.load_scenario("aborts")["abort_frac"] == 0.3
+    example = loadgen.load_scenario(str(KIT / "scenarios" / "example.json"))
+    assert example["name"] == "example" and example["burst"] == {
+        "on_s": 90,
+        "off_s": 30,
+    }
+
+    bad = tmp_path / "typo.json"
+    bad.write_text('{"concurrency": 2, "max_token": [8]}')
+    with pytest.raises(SystemExit, match="max_token"):
+        loadgen.load_scenario(str(bad))
+
+
+def test_burst_idle_window(loadgen, monkeypatch):
+    spec = {"burst": {"on_s": 10, "off_s": 5}}
+    monkeypatch.setattr(loadgen.time, "time", lambda: 112.0)  # 12 s into a 15 s period
+    assert loadgen.in_burst_off(spec, 100.0) == pytest.approx(3.0)
+    monkeypatch.setattr(loadgen.time, "time", lambda: 104.0)
+    assert loadgen.in_burst_off(spec, 100.0) == 0.0
+    assert loadgen.in_burst_off({"burst": None}, 100.0) == 0.0
+
+
+def test_aborted_requests_and_requests_csv(loadgen, tmp_path):
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            time.sleep(0.3)  # longer than abort_after_s
+            data = b'{"usage": {"prompt_tokens": 7, "completion_tokens": 3}}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    spec = loadgen.load_scenario("steady")
+    spec.update(seconds=1.0, concurrency=2, abort_frac=0.5, abort_after_s=0.1)
+    out_csv = tmp_path / "requests.csv"
+    args = argparse.Namespace(
+        url=f"http://127.0.0.1:{server.server_port}",
+        model="m",
+        requests_csv=str(out_csv),
+    )
+    try:
+        summary = loadgen.run(spec, args)
+    finally:
+        server.shutdown()
+
+    assert summary["scenario"] == "steady"
+    assert summary["aborted"] > 0 and summary["errors"] == 0
+    assert summary["requests"] == summary["aborted"] + len(
+        [r for r in out_csv.read_text().splitlines()[1:] if ",ok," in r]
+    )
+    assert out_csv.read_text().startswith("start,latency_s,outcome")
+
+
+# ---------------------------------------------------------------- checker: soak (S), leak (D)
+def _soak_dir(tmp_path: Path, *, gpu_growth_mib: int = 0, kv_end: float = 0.0) -> Path:
+    d = tmp_path / "out" / "S" / "steady"
+    model = tmp_path / "model-s"
+    model.mkdir(parents=True, exist_ok=True)
+    (model / "config.json").write_text(json.dumps(MISTRAL))
+    d.mkdir(parents=True)
+    (d / "loadgen.json").write_text(
+        json.dumps({"requests": 100, "errors": 0, "aborted": 0, "end": T0 + 600})
+    )
+    gpu = ["ts,pid,process_name,used_mib"]
+    rss = ["ts,pid,rss_kib,args"]
+    for i in range(61):
+        ts = int(T0) + 10 * i
+        gpu.append(f"{ts},410,VLLM::EngineCore,{45000 + gpu_growth_mib * i // 60}")
+        rss.append(f"{ts},400,2048000,python3 /usr/local/bin/vllm serve")
+    (d / "gpu-procs.csv").write_text("\n".join(gpu) + "\n")
+    (d / "host-rss.csv").write_text("\n".join(rss) + "\n")
+    rows = _engine_rows(6, model)
+    for i, r in enumerate(rows):
+        r["kv_usage_frac"] = 0.5 if i < 5 else kv_end
+        r["kv_running_requests"] = 3 if i < 5 else 0
+    _put_rows(d / "node", rows)
+    (d / "requests.csv").write_text(
+        "start,latency_s,outcome,prompt_tokens,completion_tokens\n"
+        + "".join(f"{T0 + i * 6:.3f},1.0,ok,50,20\n" for i in range(100))
+    )
+    (d / "metrics-timeline.txt").write_text("1 vllm:x 1\n")
+    return tmp_path / "out"
+
+
+def _report(checker, out, monkeypatch, capsys) -> tuple[int, str]:
+    monkeypatch.setattr(sys, "argv", ["check_results.py", str(out)])
+    with pytest.raises(SystemExit) as exit_:
+        checker.main()
+    return exit_.value.code, capsys.readouterr().out
+
+
+def test_soak_passes_when_memory_is_flat_and_kv_drains(
+    checker, tmp_path, monkeypatch, capsys
+):
+    code, report = _report(checker, _soak_dir(tmp_path), monkeypatch, capsys)
+
+    assert code == 0, report
+    assert "| PASS | S[steady]: GPU memory pid 410 VLLM::EngineCore |" in report
+    assert "| PASS | S[steady]: host RSS pid 400" in report
+    assert "| PASS | S[steady]: KV released after drain |" in report
+    assert "latency drift" in report
+
+
+def test_soak_flags_gpu_growth_and_kv_not_released(
+    checker, tmp_path, monkeypatch, capsys
+):
+    out = _soak_dir(tmp_path, gpu_growth_mib=900, kv_end=0.3)
+    code, report = _report(checker, out, monkeypatch, capsys)
+
+    assert code == 1
+    assert (
+        "| FAIL | S[steady]: GPU memory pid 410 VLLM::EngineCore | 45000 -> 45900"
+        in report
+    )
+    assert "| FAIL | S[steady]: KV released after drain |" in report
+
+
+def test_leak_phase_names_the_leaking_line(checker, tmp_path, monkeypatch, capsys):
+    d = tmp_path / "out" / "D"
+    rows = [
+        {
+            "kind": "process",
+            "ts": T0 + 30 * i,
+            "pid": 7,
+            "alloc_allocated_bytes": i * 2**28,
+        }
+        for i in range(25)  # 12 min, +0.25 GiB per 30 s
+    ]
+    _put_rows(d / "attached", rows)
+    leak = ["leaky_train.py:14 cache_activations", "leaky_train.py:19 train_step"]
+    model = ["torch/nn/modules/linear.py:116 forward"]
+    _put_snapshots(
+        d / "attached",
+        [
+            {
+                "top_sites": [
+                    {"stack": leak, "bytes": 2**28},
+                    {"stack": model, "bytes": 2**27},
+                ]
+            },
+            {
+                "top_sites": [
+                    {"stack": leak, "bytes": 6 * 2**30},
+                    {"stack": model, "bytes": 2**27},
+                ]
+            },
+        ],
+    )
+    _code, report = _report(checker, tmp_path / "out", monkeypatch, capsys)
+
+    assert "| PASS | D: leak detectable (allocator trend) | +30.00 GiB/h" in report
+    assert "| PASS | D: snapshot diff names the leaking line |" in report
+    assert "cache_activations" in report
+
+
+def test_request_errors_record_their_cause(loadgen, tmp_path):
+    class TooLong(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(400)  # e.g. vLLM: prompt longer than max_model_len
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TooLong)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    spec = loadgen.load_scenario("long_context")
+    spec.update(seconds=0.3, concurrency=1)
+    out_csv = tmp_path / "requests.csv"
+    args = argparse.Namespace(
+        url=f"http://127.0.0.1:{server.server_port}",
+        model="m",
+        requests_csv=str(out_csv),
+    )
+    try:
+        summary = loadgen.run(spec, args)
+    finally:
+        server.shutdown()
+
+    assert summary["errors"] == summary["requests"] > 0
+    lines = out_csv.read_text().splitlines()
+    assert lines[0].endswith(",detail")
+    assert all(line.endswith(",error,,,http_400") for line in lines[1:])

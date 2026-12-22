@@ -14,6 +14,8 @@ mkdir -p "$KIT"
 rsync -a --exclude '__pycache__' --exclude 'server/' --exclude 'hotdb/' \
   --exclude 'analysis.py' --exclude 'simulate.py' src/gpulens "$KIT/"
 cp deploy/runpod/pod_run.sh deploy/runpod/loadgen.py deploy/runpod/snapshot_bench.py "$KIT/"
+cp examples/leaky_train.py "$KIT/"                  # phase D workload
+mkdir -p "$KIT/scenarios" && cp deploy/runpod/scenarios/*.json "$KIT/scenarios/" 2>/dev/null || true
 {
   echo "gpu-lens $(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
   echo "commit $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- src || echo '+dirty')"
