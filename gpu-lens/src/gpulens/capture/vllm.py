@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from urllib.parse import urlsplit
 
-from gpulens.capture import procinfo
+from gpulens.capture import model_config, procinfo
 from gpulens.model import KVCacheStats, Location
 
 _METRIC_LINE = re.compile(
@@ -226,27 +226,56 @@ def kv_capacity_tokens(series: list[MetricSeries]) -> int | None:
     its labels are absent or not positive integers, or more than one series is
     present (e.g. one per data-parallel engine): per-engine pools are not summed.
     """
-    info = [point for point in series if point.name == _CACHE_CONFIG]
-    if len(info) != 1:
+    labels = _cache_config_labels(series)
+    if labels is None:
         return None
-    blocks = _positive_int(info[0].labels.get("num_gpu_blocks"))
-    block_size = _positive_int(info[0].labels.get("block_size"))
+    blocks = _positive_int(labels.get("num_gpu_blocks"))
+    block_size = _positive_int(labels.get("block_size"))
     if blocks is None or block_size is None:
         return None
     return blocks * block_size
 
 
+def _cache_config_labels(series: list[MetricSeries]) -> dict[str, str] | None:
+    info = [point for point in series if point.name == _CACHE_CONFIG]
+    return info[0].labels if len(info) == 1 else None
+
+
 def summarize(
-    series: list[MetricSeries], gpu_memory_utilization: float | None = None
+    series: list[MetricSeries],
+    gpu_memory_utilization: float | None = None,
+    flags: Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> KVCacheStats:
+    """Normalize one scrape. With the engine's ``flags`` (its root command line),
+    also derive the KV pool in bytes from the model's config.json (P1-AG-09, D-031).
+    """
     usage = _single_value(series, _USAGE)
+    usage = min(max(usage, 0.0), 1.0) if usage is not None else None
     preemptions = _single_value(series, _PREEMPTIONS)
     if preemptions is None and not any(point.name in _PREEMPTIONS for point in series):
         preemptions = _single_value(series, _PREEMPTIONS_LEGACY)
+    capacity = kv_capacity_tokens(series)
+    pool = used = per_token = source = None
+    if flags is not None and series:
+        if capacity is None:
+            source = model_config.NO_CAPACITY
+        else:
+            labels = _cache_config_labels(series) or {}
+            kvb = model_config.engine_kv_bytes(
+                flags, cache_dtype=labels.get("cache_dtype"), environ=environ
+            )
+            per_token, source = kvb.bytes_per_token, kvb.source
+            if per_token is not None:
+                pool = capacity * per_token
+                used = int(usage * pool) if usage is not None else None
     return KVCacheStats(
-        usage_frac=min(max(usage, 0.0), 1.0) if usage is not None else None,
-        pool_bytes=None,
-        capacity_tokens=kv_capacity_tokens(series),
+        usage_frac=usage,
+        pool_bytes=pool,
+        used_bytes=used,
+        bytes_per_token=per_token,
+        bytes_source=source,
+        capacity_tokens=capacity,
         gpu_memory_utilization=gpu_memory_utilization,
         running_requests=_as_int(_single_value(series, _RUNNING)),
         waiting_requests=_as_int(_single_value(series, _WAITING)),
@@ -273,7 +302,8 @@ def capture_metrics(
         endpoint_id = engine_id(url)
     except (OSError, ValueError):
         return None, [], None
-    stats = summarize(series, gpu_memory_utilization(procinfo.vllm_flags(pid)))
+    flags = procinfo.vllm_flags(pid)
+    stats = summarize(series, gpu_memory_utilization(flags), flags)
     return stats, [asdict(point) for point in series], endpoint_id
 
 
@@ -329,9 +359,13 @@ def engine_row(
     metrics_url: str | None = None,
     root: EngineRoot | None = None,
     model: str | None = None,
+    flags: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
-    """One ``kind="engine"`` row per scrape attempt; failures carry null metrics."""
-    stats = summarize(series, gpu_memory_utilization)
+    """One ``kind="engine"`` row per scrape attempt; failures carry null metrics.
+
+    ``flags`` (the engine root's command line) lets the row carry KV bytes.
+    """
+    stats = summarize(series, gpu_memory_utilization, flags)
     return {
         "v": 1,
         "ts": round(ts, 3),
@@ -343,7 +377,9 @@ def engine_row(
         "kv_usage_frac": stats.usage_frac,
         "kv_pool_bytes": stats.pool_bytes,
         "kv_capacity_tokens": stats.capacity_tokens,
-        "kv_used_bytes": None,
+        "kv_used_bytes": stats.used_bytes,
+        "kv_bytes_per_token": stats.bytes_per_token,
+        "kv_bytes_source": stats.bytes_source,
         "kv_running_requests": stats.running_requests,
         "kv_waiting_requests": stats.waiting_requests,
         "kv_num_preemptions": stats.num_preemptions,

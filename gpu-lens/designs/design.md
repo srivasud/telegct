@@ -161,7 +161,7 @@ In Phase 2, add provider-backed physical topology discovery for AMD and NVIDIA w
 
 CLI: `--vllm/--no-vllm` (default on in node mode, off with `--device-only`), `--vllm-interval` (default 10 s), `--vllm-metrics-url` (single-engine override: scraped instead of the root's port; root fields are attached when exactly one engine is discovered). `GPULENS_VLLM_INTERVAL`, `GPULENS_VLLM_METRICS_URL`, `GPULENS_VLLM_ENGINE_ID` fill unset flags, and `GPULENS_VLLM_METRICS_OWNER=false` disables discovery; flags win. `vllm_metrics_owner=True` with `mode="node"` is rejected.
 
-**Capacity gap.** The vLLM `/metrics` implementation records occupancy fraction, request gauges, and the preemption counter (`vllm:num_preemptions_total`, with fallback to older `vllm:num_preemptions`) when each has an unambiguous series. A RunPod test on vLLM 0.34.0 confirmed these names and labels (`engine`, `model_name`); idle values were zero after one short request. `kv_capacity_tokens` (P1-AG-22) records the pool size in tokens from `vllm:cache_config_info`. `kv_pool_bytes` and `kv_used_bytes` remain null until a supported vLLM version's metrics or a validated capacity source provides pool size; `gpu_memory_utilization` is not used as a substitute.
+**Capacity gap.** KV pool bytes per engine are now derived from the model's `config.json` × `kv_capacity_tokens` (P1-AG-09, D-031, proposed until the RunPod comparison with vLLM's startup log). The vLLM `/metrics` implementation records occupancy fraction, request gauges, and the preemption counter (`vllm:num_preemptions_total`, with fallback to older `vllm:num_preemptions`) when each has an unambiguous series. A RunPod test on vLLM 0.34.0 confirmed these names and labels (`engine`, `model_name`); idle values were zero after one short request. `kv_capacity_tokens` (P1-AG-22) records the pool size in tokens from `vllm:cache_config_info`. `kv_pool_bytes` and `kv_used_bytes` remain null until a supported vLLM version's metrics or a validated capacity source provides pool size; `gpu_memory_utilization` is not used as a substitute.
 
 ### 4.4 Agent — `src/gpulens/agent.py`
 
@@ -240,7 +240,8 @@ Framework-free Web Components with Shadow DOM: `<gpu-lens-app>`, `<gpu-lens-heat
 | `pid, proc_name, workload` | workload ∈ `vllm`, `torch`, `other` |
 | `proc_used_bytes` | driver-reported for this process |
 | `alloc_reserved_bytes, alloc_allocated_bytes, alloc_peak_bytes, alloc_retries` | allocator (in-process mode only) |
-| `kv_usage_frac, kv_pool_bytes, gpu_mem_util_setting` | vLLM |
+| `kv_usage_frac, kv_pool_bytes, gpu_mem_util_setting` | vLLM. On engine rows `kv_pool_bytes = kv_capacity_tokens × kv_bytes_per_token` and `kv_used_bytes = kv_usage_frac × kv_pool_bytes` (P1-AG-09, D-031; estimates until validated) |
+| `kv_bytes_per_token, kv_bytes_source` *(engine rows, D-031)* | engine-wide bytes per token from the model's local `config.json`; source `config`, or why unknown: `no_capacity`, `no_model`, `no_config`, `bad_config`, `unknown_dtype`, `unsupported:<reason>` |
 | `idle_bytes` *(derived at ingest)* | held but unused: `(1-kv_usage)×kv_pool` for vLLM, else `reserved−allocated` |
 | `kv_capacity_tokens` *(P1-AG-22)* | `num_gpu_blocks × block_size` from the `vllm:cache_config_info` labels; exact, no model config needed. Null when the series is missing, a label is absent or not a positive integer, or several series are present (one per data-parallel engine; not summed) |
 | `vllm_scrape_status` *(engine rows, D-025)* | `ok`, `refused`, `timeout`, `http_<code>`, `no_vllm_metrics`, `parse_error`, `unreachable` (other network errors), `no_endpoint` (no entrypoint/port visible, or malformed override URL) |
@@ -346,7 +347,7 @@ The target deployment runs ClickHouse, an object store plus the selected Iceberg
 |---|---|---|
 | Q-1 | How does Helios expose rack / tray / OAM slot to software (amdsmi, BMC/Redfish, inventory DB)? | HPE / AMD Helios contact |
 | Q-2 | Which `amdsmi` API version ships with the target ROCm (process-list shape, bytes vs MB)? | validate with `gpulens probe` on hardware |
-| Q-3 | Best way to get vLLM's KV pool size in bytes (startup log "GPU KV cache size", `cache_config_info` × block bytes)? | vLLM source / test on MI300X |
+| Q-3 | Best way to get vLLM's KV pool size in bytes (startup log "GPU KV cache size", `cache_config_info` × block bytes)? | vLLM source / test on MI300X; working answer: D-031 (`config.json` × `cache_config_info` tokens), validated against the startup log on RunPod |
 | Q-4 | vLLM V1 runs GPU work in worker subprocesses — confirm pid → API-server mapping for metrics scraping. | test on hardware |
 | Q-5 | Do CPX / NPS4 partitions appear as separate devices in amdsmi process lists? | test on hardware |
 | Q-6 | Which Iceberg catalog and query engine should back archive commits and long-range API queries? | evaluate operational fit and API query requirements before implementation |

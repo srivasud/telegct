@@ -46,6 +46,58 @@ def cache_config(metrics: Path) -> dict[str, str] | None:
     return None
 
 
+_LOG_GIB = re.compile(r"Available KV cache memory:\s*([\d.]+)\s*GiB")
+_LOG_TOKENS = re.compile(r"GPU KV cache size:\s*([\d,]+)\s*tokens")
+
+
+def vllm_log_kv(log: Path) -> tuple[float | None, int | None]:
+    """vLLM's own startup view of the KV pool: GiB per worker and tokens."""
+    if not log.exists():
+        return None, None
+    text = log.read_text(errors="replace")
+    gib = _LOG_GIB.findall(text)
+    tokens = _LOG_TOKENS.findall(text)
+    return (
+        float(gib[-1]) if gib else None,
+        int(tokens[-1].replace(",", "")) if tokens else None,
+    )
+
+
+def kv_bytes_check(ok: list[dict], log: Path, phase: str) -> None:
+    """P1-AG-09 / D-031: derived pool bytes vs vLLM's startup log (within 5%)."""
+    sources = Counter(y.get("kv_bytes_source") for y in ok)
+    pools = {y.get("kv_pool_bytes") for y in ok}
+    pool = next(iter(pools)) if len(pools) == 1 else None
+    check(
+        f"{phase}: kv_pool_bytes derived (P1-AG-09)",
+        bool(pool) and set(sources) == {"config"},
+        f"sources {dict(sources)}; bytes/token {ok[-1].get('kv_bytes_per_token')}; "
+        f"pool {pool / 2**30:.2f} GiB"
+        if pool
+        else f"sources {dict(sources)}",
+    )
+    gib, tokens = vllm_log_kv(log)
+    if pool and gib:
+        n_gpus = max(1, len(json.loads(ok[-1].get("engine_gpu_uuids") or "[]")))
+        ours = pool / 2**30 / n_gpus
+        check(
+            f"{phase}: pool bytes vs vLLM log (D-031 validation)",
+            abs(ours / gib - 1) <= 0.05,
+            f"derived {ours:.2f} GiB/GPU vs log 'Available KV cache memory' "
+            f"{gib:.2f} GiB ({(ours / gib - 1) * 100:+.1f}%); log tokens {tokens}, "
+            f"rows {ok[-1].get('kv_capacity_tokens')}",
+        )
+    else:
+        check(
+            f"{phase}: pool bytes vs vLLM log (D-031 validation)",
+            None,
+            f"not compared: log GiB {gib}, log tokens {tokens}",
+        )
+    used = [y["kv_used_bytes"] for y in ok if y.get("kv_used_bytes") is not None]
+    if used:
+        check(f"{phase}: KV used bytes", None, f"peak {max(used) / 2**30:.2f} GiB")
+
+
 def median_gap(ts: list[float]) -> float | None:
     ts = sorted(ts)
     gaps = [b - a for a, b in itertools.pairwise(ts)]
@@ -103,6 +155,7 @@ def phase_a(d: Path) -> None:
         )
         if cfg:
             check("A: cache_config_info labels", None, json.dumps(cfg, sort_keys=True))
+        kv_bytes_check(ok, d / "vllm.log", "A")
         peak = max((y["kv_usage_frac"] or 0) for y in ok)
         run = max((y["kv_running_requests"] or 0) for y in ok)
         check(

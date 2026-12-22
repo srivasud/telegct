@@ -48,7 +48,7 @@ bash runpod-kit/pod_run.sh --cleanup
 
 | Phase | Setup | Expect |
 |---|---|---|
-| A | `vllm serve` + node agent alone (`--interval 30 --vllm-interval 10`); 60 s idle, 5 min load, 60 s idle | `engine` rows with `vllm_scrape_status=ok`, one engine id, root pid, model, `kv_capacity_tokens = num_gpu_blocks × block_size` from `/metrics`, occupancy rising under load |
+| A | `vllm serve` + node agent alone (`--interval 30 --vllm-interval 10`); 60 s idle, 5 min load, 60 s idle | `engine` rows with `vllm_scrape_status=ok`, one engine id, root pid, model, `kv_capacity_tokens = num_gpu_blocks × block_size` from `/metrics`, `kv_pool_bytes` within 5% of vLLM's "Available KV cache memory" log line (D-031), `kv_used_bytes` and occupancy rising under load |
 | B | vLLM started through `python -m gpulens.run` as the metrics owner (snapshot every 60 s) + node agent | `<pid>.vllm-owner` marker; node agent writes **no** engine rows; attached owner writes `ok` engine rows; owner snapshots carry `vllm_metrics` |
 | C | steady torch matmul loop, 3 min baseline then 3 min attached (snapshot every 30 s) | snapshot count, size, step-time p50/p99 vs baseline and near snapshots |
 
