@@ -357,3 +357,7 @@ The target deployment runs ClickHouse, an object store plus the selected Iceberg
 | Q-10 | For V1 with `--api-server-count > 1` and `--data-parallel-size > 1`, which process is the engine root and how are DP engines labeled in `/metrics`? (RunPod: NVML showed `VLLM::EngineCor`, not the API server.) | RunPod / hardware test |
 | Q-11 | Which Slurm mapping works on target clusters (cgroup v1/v2 path, environ access under the agent's privileges)? | test on a Slurm cluster |
 | Q-12 | Is per-process compute utilization available from NVML/amdsmi inside containers on target platforms? | `gpulens probe` on hardware |
+| Q-13 | Which token-efficiency and offload series does the deployed vLLM expose, under which names and flags (estimated FLOPs/read/write bytes, waiting-by-reason, KV-offload and fetch-pipeline counters)? | RunPod `/metrics` inventory (P1-OPS-10), vLLM release notes |
+| Q-14 | Is DCGM profiling (`DRAM_ACTIVE`) or amdsmi UMC/HBM bandwidth available inside containers on target nodes, and at what overhead? | `gpulens probe` on hardware |
+| Q-15 | How can XID / RAS events be collected without privileged access (kernel log, NVML events, amdsmi RAS events)? | hardware test, container permissions |
+| Q-16 | How should host and cooling energy be allocated to GPUs for joules per token: a configurable factor, or the telegct PDU/CDU join? | owner decision; telegct C8/C9 data |

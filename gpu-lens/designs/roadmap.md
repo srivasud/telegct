@@ -10,6 +10,7 @@
 > Multi-worker decision D-021: each worker SDK emits its own process data; one node agent emits device rows. Complete and validate the local agent before starting collector integration, then build the viewer.
 > Topology decision D-022: provider-backed AMD/NVIDIA physical placement discovery is planned for Phase 2 where supported; environment and inventory mappings remain fallbacks, and unknown placement must not be guessed.
 > vLLM observability decision D-023: measure KV-cache capacity/occupancy and request pressure at engine scope, explicitly assign one scrape owner per engine, and sample on an independent configurable cadence. Initial scrape/10-second collection is implemented; capacity bytes and automatic duplicate-owner protection remain open.
+> Proposed decision D-032: token-ops efficiency telemetry (cost per token, power/thermals, OOM prevention, CPU/NUMA) with a separate health cadence; facility cooling stays in the telegct collectors.
 > Proposed decisions D-025–D-030: node-agent vLLM engine discovery with recorded scrape status; observe → explain → act findings catalog; Slurm job mapping with advisory-first recommendations; request/flow attribution from request records; model-owner cost report from runtime metrics; KV retention and fragmentation findings.
 
 ## Current execution order
@@ -130,6 +131,46 @@ Collector and viewer work are intentionally out of scope until the local agent, 
 | P1-UI-08 | GPU memory map view | Stacked bar per GPU per design §5.4a: free, driver overhead, per process; vLLM split into weights/workspace/KV in use/KV idle; unknown layers shown as unknown, not guessed | ⬜ |
 | P1-UI-09 | Inference engine drill-down | Engine's GPUs side by side; KV in use, running/waiting, tokens/s per GPU, preemptions over time; `--gpu-memory-utilization` vs observed peak; flow breakdown when request rows exist | ⬜ |
 | P1-UI-10 | Training job drill-down | Allocator allocated/reserved/peak timeline, top allocation sites, leak trend, OOM snapshot link, compute activity | ⬜ |
+
+#### Token-ops efficiency (D-032, proposed; `backends/`, `capture/`, `analysis.py`)
+
+Four signal groups from the Dec 2026 token-ops research. Ownership: gpu-lens measures GPUs, vLLM engines and the node's host; facility cooling and power (CDU, PDU, BMC) come from the telegct collectors and are joined by topology. vLLM metric names are normalised only after they are seen in a captured `/metrics` of the deployed version (P1-OPS-10); until then they stay in the raw labeled series that engine rows already keep (`vllm_metrics_json`).
+
+**1. Cost efficiency (joules and $ per usable token)**
+
+| ID | Task | Acceptance criteria | Status |
+|---|---|---|---|
+| P1-EFF-01 | Token throughput and request outcomes per engine | Raw counter totals on engine rows from `vllm:prompt_tokens_total`, `vllm:generation_tokens_total`, `vllm:request_success_total{finished_reason}` (stop/length/abort), `vllm:prefix_cache_queries_total` / `vllm:prefix_cache_hits_total`; rates and hit ratio at query time; abort ratio from `finished_reason="abort"`. Client retries are not visible to vLLM: they need request rows (D-028) | ⬜ |
+| P1-EFF-02 | Latency tails | p50/p95/p99 per window from the TTFT, inter-token, queue-time and end-to-end histograms (`vllm:time_to_first_token_seconds`, `vllm:inter_token_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:e2e_request_latency_seconds`); cumulative buckets stored raw, quantiles at query time | ⬜ |
+| P1-EFF-03 | GPU power and performance state | Backends fill the planned `gpu_power_watts`, plus power limit (fraction of cap) and performance state (NVIDIA P-state; AMD performance level / current clocks); sampled on the health cadence (D-032); null when unsupported | ⬜ |
+| P1-EFF-04 | Compute- vs bandwidth-bound proxy | vLLM's estimated FLOPs and read/write bytes counters where the deployed version exposes them (names and enabling flag to be confirmed, Q-13); device memory-controller busy % (NVML memory utilization / amdsmi UMC activity). True HBM bandwidth (DCGM `DRAM_ACTIVE`) is Phase 2 (Q-14). Shares backend work with P1-AG-23 | ⬜ |
+| P1-EFF-05 | Energy and cost per usable token (KPI) | Query-time KPI per engine and window: joules per accepted output token = ∫ GPU W of the engine's GPUs ÷ output tokens of successful requests; host/cooling share added from a configurable factor (PUE-style) or, when available, the telegct PDU/CDU join; $ per 1M output tokens from configurable $/kWh and GPU-hour price. Prefix-cache "avoided prefill" tokens are reported as a separate column, not folded into the denominator (modelling assumption, shown with its inputs). Feeds P4-MOD-01 | ⬜ |
+
+**2. Power and cooling (anti-hotspot)**
+
+| ID | Task | Acceptance criteria | Status |
+|---|---|---|---|
+| P1-HLT-01 | GPU thermals | Edge, hotspot/junction and HBM temperatures (amdsmi exposes all three; NVML GPU temperature plus memory temperature where supported); null when unsupported | ⬜ |
+| P1-HLT-02 | Throttle reasons | Normalised throttle flags and cumulative throttled time: NVML clock-event reasons (HW thermal, SW thermal, SW power cap, HW power brake, sync boost) and amdsmi throttle status / violation counters | ⬜ |
+| P1-HLT-03 | Per-node skew | Min/max/spread of temperature, power and clocks across GPUs of a tray/node; "hot GPU in tray" and "throttled while peers are not" findings extend `hot_gpus` (P1-API-09) | ⬜ |
+| P1-HLT-04 | Facility cooling join | Airflow/fan (BMC Redfish), coolant supply/return ΔT and flow (CDU SNMP) and rack power (PDU) read from telegct tables (collector_plan C8/C9), joined to GPUs by topology; gpu-lens does not poll BMCs or CDUs. Datacenter GPUs are passively cooled, so there is no GPU fan RPM | ⬜ (needs telegct C8/C9) |
+
+**3. OOM prevention (KV cache, offload, VRAM)**
+
+| ID | Task | Acceptance criteria | Status |
+|---|---|---|---|
+| P1-OOM-01 | KV pressure trend | Rate of change of `kv_usage_frac` and projected time-to-full per engine; waiting requests split by reason where vLLM exposes it (Q-13); finding when the pool is projected full within N minutes while requests wait | ⬜ |
+| P1-OOM-02 | Headroom vs reservation | Free device memory vs the engine's reservation (`gpu_mem_util_setting × total`); finding when co-located processes are growing into the reserved share (uses device, process and engine rows already collected) | ⬜ |
+| P1-OOM-03 | KV offload / connector health | Offload pool used/pinned blocks, pending stores, load/store counters and fetch-pipeline depth from the KV connector in use (native CPU offload, LMCache, …); names are connector- and version-specific, so normalise only confirmed names (Q-13) | ⬜ |
+| P1-OOM-04 | Memory integrity | ECC single-/double-bit counters, retired pages / row-remap state (NVML) or bad pages (amdsmi RAS), PCIe replay counter on the health cadence; XID errors are events, not counters: read from the kernel log or NVML event API as separate event rows where permitted (Q-15) | ⬜ |
+
+**4. CPU and NUMA next to the GPU**
+
+| ID | Task | Acceptance criteria | Status |
+|---|---|---|---|
+| P1-HOST-01 | GPU-local NUMA availability | GPU → NUMA node from `/sys/bus/pci/devices/<bdf>/numa_node` and `local_cpulist`; per NUMA node: idle cores (from `/proc/stat` deltas), longest run of contiguous idle cores, L3 sharing groups, free RAM (`/sys/devices/system/node/node*/meminfo`); stdlib only | ⬜ |
+| P1-HOST-02 | Host pressure and contention | PSI (`/proc/pressure/{memory,cpu,io}`) as the primary stall signal, `/proc/vmstat` direct-reclaim and kswapd counters, per-NUMA run-queue depth and iowait; correlate with KV offload, weight-load and checkpoint windows. Pinned-memory allocation failures are only visible inside the process (optional attach-SDK hook) | ⬜ |
+| P1-OPS-10 | vLLM metric inventory per version | From RunPod `/metrics` dumps (soak phase S), list every series name and label per vLLM version; P1-EFF/OOM tasks normalise only names in this inventory; results in `designs/hw-validation.md` | ⬜ |
 
 #### Packaging, test, demo
 
